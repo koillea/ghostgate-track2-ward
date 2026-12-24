@@ -1,0 +1,13 @@
+{
+  "top": "regvault",
+  "rtl": [
+    "rtl/regvault.v"
+  ],
+  "clock": "clk",
+  "reset": "rst",
+  "tests": [
+    "tests/lock.json",
+    "tests/scratch.json"
+  ],
+  "threat_model": "threat_model.json"
+}

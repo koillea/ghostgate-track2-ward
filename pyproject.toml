@@ -1,0 +1,26 @@
+[project]
+name = "ghostgate-track2-ward"
+version = "0.1.0"
+description = "Track 2 assurance agent for IEEE HOST 2027 GhostGate"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["ward"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+files = ["ward"]

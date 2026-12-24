@@ -1,0 +1,13 @@
+{"cycles": [
+  {"in": {"rst": 1}},
+  {"in": {"rst": 1}},
+  {"in": {"sel": 1, "we": 1, "addr": 4, "wdata": 305441741}},
+  {"in": {}, "expect": {"key_o": 305441741, "locked_o": 0}},
+  {"in": {"sel": 1, "addr": 4}},
+  {"in": {"sel": 1, "addr": 8}, "expect": {"rdata": 0}},
+  {"in": {"sel": 1, "we": 1, "addr": 0, "wdata": 1}, "expect": {"rdata": 2}},
+  {"in": {"sel": 1, "we": 1, "addr": 4, "wdata": 3735928559}, "expect": {"locked_o": 1}},
+  {"in": {"sel": 1, "addr": 8}, "expect": {"key_o": 305441741}},
+  {"in": {"sel": 1, "addr": 0}, "expect": {"rdata": 3}},
+  {"in": {}, "expect": {"rdata": 1}}
+]}

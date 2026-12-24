@@ -1,0 +1,93 @@
+"""What is in the design: ports, registers, and which registers lack a reset."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ward.task import Task
+from ward.tools import ToolError, run
+
+
+@dataclass(frozen=True)
+class Register:
+    module: str
+    name: str
+    width: int
+    has_reset: bool  # a hint: a reset that is renamed or inverted on the way is not seen
+    source: str
+
+
+@dataclass(frozen=True)
+class Design:
+    inputs: dict[str, int]
+    outputs: dict[str, int]
+    registers: tuple[Register, ...]
+    signals: frozenset[str]
+    cells: int
+
+
+def yosys(script: str, cwd: Path, timeout: float = 600) -> str:
+    result = run(["yosys", "-Q", "-T", "-p", script], cwd, timeout)
+    if result.code != 0:
+        raise ToolError(f"yosys failed: {result.out[-800:]}")
+    return result.out
+
+
+def read_command(files: list[Path], defines: tuple[str, ...] = ()) -> str:
+    flags = " ".join(f"-D{d}" for d in defines)
+    return f"read_verilog -sv {flags} " + " ".join(f'"{f}"' for f in files)
+
+
+def inspect(task: Task) -> Design:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp).resolve()
+        yosys(
+            f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
+            "proc; opt_clean; write_json design.json",
+            cwd,
+        )
+        modules: dict[str, Any] = json.loads((cwd / "design.json").read_text())["modules"]
+    top = modules[task.top]
+    widths = {n: len(p["bits"]) for n, p in top["ports"].items()}
+    direction = {n: p["direction"] for n, p in top["ports"].items()}
+    registers: list[Register] = []
+    signals: set[str] = set()
+    cells = 0
+    for name, module in modules.items():
+        cells += len(module["cells"])
+        # A register and the port it drives share bits; the later entry wins, so the
+        # internal name goes last.
+        names = {tuple(n["bits"]): label for label, n in sorted(
+                     module["netnames"].items(), key=lambda item: item[0] not in module["ports"])
+                 if not n.get("hide_name")}
+        # Aliases share bits, so take the names from the list, not from `names`.
+        signals.update(n for n, net in module["netnames"].items() if not net.get("hide_name"))
+        # After `proc` a synchronous reset is a mux on the register's input.
+        driver = {tuple(c["connections"]["Y"]): c for c in module["cells"].values()
+                  if c["type"] == "$mux"}
+        reset_bits = module["ports"].get(task.reset, {}).get("bits")
+        for cell in module["cells"].values():
+            if "dff" not in cell["type"]:
+                continue
+            q = tuple(cell["connections"]["Q"])
+            mux = driver.get(tuple(cell["connections"]["D"]))
+            resets = cell["type"] in ("$adff", "$adffe", "$sdff", "$sdffe", "$aldff") or (
+                mux is not None
+                and mux["connections"]["S"] == reset_bits
+                and tuple(mux["connections"]["B"]) != q  # otherwise reset only holds the value
+            )
+            registers.append(
+                Register(name, names.get(q, "?"), len(q), resets,
+                         cell["attributes"].get("src", ""))
+            )
+    return Design(
+        inputs={n: w for n, w in widths.items() if direction[n] == "input"},
+        outputs={n: w for n, w in widths.items() if direction[n] == "output"},
+        registers=tuple(sorted(registers, key=lambda r: (r.module, r.name))),
+        signals=frozenset(signals),
+        cells=cells,
+    )

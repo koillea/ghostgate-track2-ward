@@ -1,0 +1,27 @@
+{
+  "clauses": [
+    {
+      "id": "C1",
+      "text": "Once locked, the key cannot change until reset.",
+      "assets": [
+        "key",
+        "lock"
+      ]
+    },
+    {
+      "id": "C2",
+      "text": "Software can never read the key.",
+      "assets": [
+        "key",
+        "rdata"
+      ]
+    },
+    {
+      "id": "C3",
+      "text": "The lock can only be cleared by reset.",
+      "assets": [
+        "lock"
+      ]
+    }
+  ]
+}

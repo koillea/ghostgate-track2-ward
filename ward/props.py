@@ -1,0 +1,112 @@
+"""Properties, and how they are attached to a design.
+
+Open-source Yosys accepts immediate assertions only, so a property is a condition
+sampled at the clock edge: whenever `when` holds, `expect` must hold. It is written
+into a copy of the module it talks about, which lets it name internal signals. The
+same text serves the simulator and the solver.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from ward.task import Task
+
+
+class PropertyError(ValueError):
+    """A property is malformed or names a module the design does not have."""
+
+
+# Properties are data from an evidence file; they must stay plain expressions.
+_FORBIDDEN = re.compile(r"[`;\"\\]|\$(?!past\b|stable\b|changed\b|rose\b|fell\b)|//|/\*")
+_MODULE = re.compile(r"\bmodule\s+(?:automatic\s+)?(\w+)\b.*?\bendmodule\b", re.S)
+_NAME = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+@dataclass(frozen=True)
+class Property:
+    id: str
+    clause: str
+    module: str
+    when: str
+    expect: str
+
+    def __post_init__(self) -> None:
+        for name in (self.id, self.module):
+            if not _NAME.match(name):
+                raise PropertyError(f"not a plain name: {name!r}")
+        for expr in (self.when, self.expect):
+            if not expr.strip() or _FORBIDDEN.search(expr):
+                raise PropertyError(f"{self.id}: expression not allowed: {expr!r}")
+            depth = 0
+            for char in expr:
+                depth += (char == "(") - (char == ")")
+                if depth < 0:
+                    break
+            if depth != 0:
+                raise PropertyError(f"{self.id}: unbalanced parentheses: {expr!r}")
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @staticmethod
+    def from_json(raw: dict[str, Any]) -> Property:
+        try:
+            fields = ("id", "clause", "module", "when", "expect")
+            return Property(**{k: str(raw[k]) for k in fields})
+        except KeyError as exc:
+            raise PropertyError(f"property is missing {exc}") from exc
+
+
+def blank_comments(text: str) -> str:
+    """Replace comments and strings with spaces, keeping every offset."""
+    pattern = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"", re.S)
+    return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _block(prop: Property, clock: str) -> str:
+    return f"""
+`ifdef WARD_{prop.id}
+  reg ward_live_{prop.id} = 1'b0;
+  always @(posedge {clock}) ward_live_{prop.id} <= 1'b1;
+  always @(posedge {clock}) if (ward_live_{prop.id} && ({prop.when})) begin
+`ifdef WARD_SIM
+    if (!({prop.expect})) $display("WARD_VIOLATION {prop.id} %0t", $time);
+`elsif WARD_COVER
+    cover (1'b1);
+`else
+    assert ({prop.expect});
+`endif
+  end
+`endif
+"""
+
+
+def attach(task: Task, props: list[Property], dest: Path) -> list[Path]:
+    """Copy the design into `dest` with `props` added; returns the new files."""
+    placed: set[str] = set()
+    paths = []
+    for index, source in enumerate(task.rtl_paths()):
+        text = source.read_text(errors="replace")
+        plain = blank_comments(text)
+        inserts: list[tuple[int, str]] = []
+        for match in _MODULE.finditer(plain):
+            end = match.end() - len("endmodule")
+            block = "".join(_block(p, task.clock) for p in props if p.module == match[1])
+            placed.update(p.id for p in props if p.module == match[1])
+            if match[1] == task.top:
+                block += f"\n`ifdef FORMAL\n  initial assume ({task.reset});\n`endif\n"
+            inserts.append((end, block))
+        for end, block in reversed(inserts):
+            text = text[:end] + block + text[end:]
+        # Two sources may share a file name in different folders.
+        path = dest / f"{index:03d}_{source.name}"
+        path.write_text(text)
+        paths.append(path)
+    missing = [p.id for p in props if p.id not in placed]
+    if missing:
+        raise PropertyError(f"no such module for: {', '.join(missing)}")
+    return paths

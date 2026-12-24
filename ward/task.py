@@ -1,0 +1,94 @@
+"""The task as the Ward sees it: a design, public tests and a threat model.
+
+The layout is ours until the official kit arrives; only this file should need to
+change then.
+
+    task.json          {"top", "rtl": [...], "clock", "reset", "tests": [...], "threat_model"}
+    threat_model.json  {"clauses": [{"id", "text", "assets": [...]}]}
+    tests/*.json       vectors: {"cycles": [{"in": {...}, "expect": {...}}]}
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+
+class TaskError(ValueError):
+    """The task folder is malformed."""
+
+
+@dataclass(frozen=True)
+class Clause:
+    id: str
+    text: str
+    assets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Task:
+    root: Path
+    top: str
+    rtl: tuple[str, ...]
+    clock: str
+    reset: str
+    tests: tuple[str, ...]
+    clauses: tuple[Clause, ...]
+
+    def rtl_paths(self) -> list[Path]:
+        return [inside(self.root, name) for name in self.rtl]
+
+    def hashes(self) -> dict[str, str]:
+        return {n: sha256(p) for n, p in zip(self.rtl, self.rtl_paths(), strict=True)}
+
+    def with_rtl(self, root: Path, rtl: tuple[str, ...]) -> Task:
+        """The same task, pointed at other sources (used for mutants)."""
+        return replace(self, root=root, rtl=rtl)
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def inside(root: Path, name: str) -> Path:
+    """Resolve `name` under `root`, refusing anything that escapes it."""
+    path = (root / name).resolve()
+    if not path.is_relative_to(root.resolve()):
+        raise TaskError(f"path leaves the task folder: {name}")
+    if not path.is_file():
+        raise TaskError(f"missing file: {name}")
+    return path
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise TaskError(f"cannot read {path.name}: {exc}") from exc
+
+
+def load(folder: Path) -> Task:
+    root = folder.resolve()
+    raw = read_json(root / "task.json")
+    try:
+        model = read_json(inside(root, raw["threat_model"]))
+        task = Task(
+            root=root,
+            top=raw["top"],
+            rtl=tuple(raw["rtl"]),
+            clock=raw["clock"],
+            reset=raw["reset"],
+            tests=tuple(raw["tests"]),
+            clauses=tuple(
+                Clause(c["id"], c["text"], tuple(c["assets"])) for c in model["clauses"]
+            ),
+        )
+    except (KeyError, TypeError) as exc:
+        raise TaskError(f"task is missing a field: {exc}") from exc
+    task.rtl_paths()
+    for test in task.tests:
+        inside(root, test)
+    return task
