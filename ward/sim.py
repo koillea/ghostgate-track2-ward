@@ -28,9 +28,10 @@ class Simulator:
     """A compiled design. Building is slow and running is fast, so build once."""
 
     def __init__(self, task: Task, design: Design, props: list[Property] | None = None,
-                 watch: str | None = None, show: tuple[str, ...] | None = None) -> None:
+                 watch: str | None = None, show: tuple[str, ...] | None = None,
+                 twins: bool = False) -> None:
         """`watch` is an extra expression to print; `show` limits which outputs are printed."""
-        self.task, self.design = task, design
+        self.task, self.design, self.twins = task, design, twins
         self._printed = {n: f"o_{n}" for n in (design.outputs if show is None else show)}
         if watch:
             self._printed["ward_probe"] = watch
@@ -95,7 +96,11 @@ class Simulator:
             raise ToolError(f"verilator could not build the design: {result.out[-1500:]}")
 
     def run(self, cycles: list[Cycle], seed: int = 1) -> Trace:
-        """Seeds other than 1 start unreset registers from different random values."""
+        """Seeds other than 1 start unreset registers from different random values.
+
+        Two copies of a design must start alike, so they get all zeros or all ones.
+        """
+        fill = (seed + 1) % 2 if self.twins else 2
         rows = []
         for index, cycle in enumerate(cycles):
             unknown = set(cycle) - set(self.inputs)
@@ -113,7 +118,7 @@ class Simulator:
             handle.flush()
             result = run(
                 [str(self._dir / "obj_dir" / "Vward_tb"), f"+vec={handle.name}",
-                 f"+n={len(cycles)}", "+verilator+rand+reset+2", f"+verilator+seed+{seed}"],
+                 f"+n={len(cycles)}", f"+verilator+rand+reset+{fill}", f"+verilator+seed+{seed}"],
                 self._dir, 300,
             )
         if f"WARD_DONE {len(cycles)}\n" not in result.out:

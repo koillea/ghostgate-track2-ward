@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+from collections import Counter
 
 from ward.design import Design
 from ward.props import blank_comments
@@ -30,7 +31,7 @@ class Player:
     """Makes runs. The same seed always makes the same runs."""
 
     def __init__(self, task: Task, design: Design, cases: list[TestCase], seed: int) -> None:
-        self.reset = task.reset
+        self.reset, self.active = task.reset, task.reset_active
         self.rng = random.Random(seed)
         self.inputs = {n: w for n, w in design.inputs.items() if n not in (task.clock, task.reset)}
         self.pool = constants(task)
@@ -51,9 +52,25 @@ class Player:
             return rng.choice((0, top, 1))
         return rng.getrandbits(width)
 
+    def _variation(self, length: int) -> list[Cycle]:
+        """A public test with other data: the same steps, so the design does real work.
+
+        Small numbers and repeated ones are kept, since they tend to be commands.
+        """
+        cycles = [dict(c) for c in self.rng.choice(self.cases)][:length]
+        wide = [n for n, w in self.inputs.items() if w >= 8]
+        seen = Counter((n, row[n]) for row in cycles for n in wide if n in row)
+        for row in cycles:
+            for n in wide:
+                if row.get(n, 0) > 255 and seen[n, row[n]] == 1 and self.rng.random() < 0.7:
+                    row[n] = self.rng.getrandbits(self.inputs[n])
+        return cycles
+
     def run(self, length: int) -> list[Cycle]:
         rng = self.rng
-        cycles: list[Cycle] = [{self.reset: 1}, {self.reset: 1}]
+        if self.cases and rng.random() < 0.3:
+            return self._variation(length)
+        cycles: list[Cycle] = [{self.reset: self.active}, {self.reset: self.active}]
         if self.cases and rng.random() < 0.5:
             # Continue from a public test, so that set-up steps have already happened.
             cycles = [dict(c) for c in rng.choice(self.cases)][: max(2, length // 2)]
@@ -62,7 +79,7 @@ class Player:
         while len(cycles) < length:
             row = {n: self._value(n, w, busy[n], recent) for n, w in self.inputs.items()}
             recent = (recent + [v for n, v in row.items() if self.inputs[n] > 4])[-4:]
-            if rng.random() < 0.005:
-                row[self.reset] = 1
+            quiet = rng.random() >= 0.005
+            row[self.reset] = 1 - self.active if quiet else self.active
             cycles.append(row)
         return cycles

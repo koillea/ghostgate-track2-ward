@@ -49,13 +49,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--practice", type=Path, default=Path("practice"))
     parser.add_argument("--out", type=Path, default=Path("bench_out"))
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--log", action="store_true", help="show progress")
     args = parser.parse_args(argv)
     names = args.designs or sorted(
         str(p.parent.relative_to(args.practice)) for p in args.practice.glob("*/*/task.json"))
 
     def work(name: str) -> dict[str, Any]:
         settings = Settings(seconds=1800, workers=4)
-        outcome = Ward(load(args.practice / name), settings, from_environment()).run()
+        log = (lambda line: print(name, line, file=sys.stderr, flush=True)) if args.log else (
+            lambda line: None)
+        outcome = Ward(load(args.practice / name), settings, from_environment(), log).run()
         folder = args.out / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "package.json").write_text(json.dumps(outcome.package, indent=1) + "\n")

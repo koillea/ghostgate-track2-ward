@@ -102,4 +102,5 @@ def bind(task: Task, design: Design, rule: Rule, dest: Path) -> tuple[Task, Desi
     outputs = {**design.outputs, **{f"{n}_ward_b": w for n, w in design.outputs.items()}}
     paired = Design(inputs, outputs, design.registers, design.signals, design.cells)
     # Outputs are compared from the second cycle on, once reset has reached the registers.
-    return pair, paired, Property(rule.id, rule.clause, PAIR, f"ward_ok && !{task.reset}", same)
+    when = f"ward_ok && !({task.in_reset()})"
+    return pair, paired, Property(rule.id, rule.clause, PAIR, when, same)

@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from ward import formal
+from ward.decide import DEPTH, prove
 from ward.design import Design, inspect
+from ward.flow import compile_rules, flow_model, secret_model
 from ward.props import Property, PropertyError
-from ward.rules import Rule, bind, rule_from_json
+from ward.rules import PAIR, NoFlow, Rule, bind, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.task import Task, TaskError, inside, read_json
 from ward.tools import ToolError
@@ -77,8 +79,9 @@ def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[st
     _expect(bool(cycles), "the stimulus is empty")
     # The property counts reset as normal operation unless told otherwise, so a
     # finding must come from a run that starts in reset.
-    _expect(cycles[0].get(task.reset) == 1, "the stimulus does not start in reset")
-    with Simulator(task, design, [prop]) as sim:
+    in_reset = cycles[0].get(task.reset, 0) == task.reset_active
+    _expect(in_reset, "the stimulus does not start in reset")
+    with Simulator(task, design, [prop], show=(), twins=task.top == PAIR) as sim:
         for case in load_tests(task):
             hits = sim.run(case.cycles).violations
             _expect(prop.id not in hits,
@@ -89,6 +92,22 @@ def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[st
             _expect(hits[prop.id][0] == claim["cycle"],
                     f"the property first fails at cycle {hits[prop.id][0]}, not {claim['cycle']}")
     return f"breaks {prop.id} at cycle {claim['cycle']}"
+
+
+def _replay_flow(task: Task, design: Design, rule: NoFlow, claim: dict[str, Any],
+                 work: Path) -> str:
+    """Decided on gates by our own method; SymbiYosys cannot handle two whole designs."""
+    net = compile_rules(task, design, [rule], work)
+    model = flow_model(net, rule, [c.cycles for c in load_tests(task)])
+    if claim["outcome"] == formal.PROVEN:
+        _expect(model.bad == 0 or prove(model, 300)[0], "the solver finds no proof")
+    else:
+        _expect(claim["outcome"] == formal.BOUNDED and claim["depth"] == DEPTH
+                and model.bounded(DEPTH, 300), "the solver cannot confirm the bound")
+    present = secret_model(net, rule)
+    _expect(present.ask(f"bmc3 -F {DEPTH} -T 60", 60)[1] is not None,
+            "the secret is never present, so this proves nothing")
+    return f"{rule.id} is {claim['outcome']}"
 
 
 def _replay_proof(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
@@ -136,7 +155,10 @@ def replay(task: Task, pack: dict[str, Any], workers: int = 4) -> Replay:
             _expect(rule.clause in clauses, f"no such threat-model clause: {rule.clause}")
             _expect(claim["kind"] in _KINDS, f"unknown kind: {claim['kind']}")
             with tempfile.TemporaryDirectory(prefix="ward-bind-") as tmp:
-                bound = bind(task, design, rule, Path(tmp).resolve())
+                work = Path(tmp).resolve()
+                if claim["kind"] == "proof" and isinstance(rule, NoFlow):
+                    return True, _replay_flow(task, design, rule, claim, work)
+                bound = bind(task, design, rule, work)
                 return True, _KINDS[claim["kind"]](*bound, claim)
         except (Rejected, PropertyError, TaskError, ToolError) as exc:
             return False, str(exc)

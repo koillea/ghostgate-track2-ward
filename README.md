@@ -9,8 +9,8 @@ stated security rule.** Everything else is a lead.
 
 ## Status
 
-The full loop runs unattended on the practice designs. It has not met the official kit, a design of
-contest size, a gate-level netlist, or a real language model yet.
+The full loop runs unattended on 13 small practice designs and 5 versions of a 17,800-line one. It
+has not met the official kit, a gate-level netlist, or a real language model yet.
 
 | Practice design | What is in it |
 | --- | --- |
@@ -18,21 +18,27 @@ contest size, a gate-level netlist, or a real language model yet.
 | `spn` | Block cipher: clean, harmlessly changed, 2 trojans |
 | `guard` | Debug access guard: clean, harmlessly changed, 2 trojans |
 | `chip` | Three modules in three files: clean, 1 trojan in the wiring |
+| `crypto` | 13 open-source crypto cores on one bus: clean, harmlessly changed, 3 trojans |
+
+`crypto` is built from the cores' own repositories (Joachim Strömbergson's, BSD licensed) rather
+than stored here: run `python scripts/build_large.py`.
 
 These trojans were written alongside the Ward, so scores on them say that it works, not how it will
-do against trojans it has never seen. Answers are in `practice/answers.json`; only `ward/bench.py`
-reads them.
+do against trojans it has never seen. Answers are in `answers.json` next to the designs; only
+`ward/bench.py` reads them.
 
 ## Use
 
 Needs Python 3.11 or later, a C++ compiler, and [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build)
-on `PATH` (Yosys, SymbiYosys, Verilator).
+on `PATH` (Yosys, SymbiYosys, Verilator), and `pip install numpy python-sat`. The large design needs
+about 5 GB of memory.
 
 ```
 python -m ward run practice/spn/trojan_leak out     # writes out/package.json and out/report.json
 python -m ward replay practice/spn/trojan_leak out/package.json
 python -m ward intake practice/spn/clean
 python -m ward.bench                                # every practice design, scored
+python -m ward.bench --practice practice_large      # the large ones, after building them
 python -m pytest
 ```
 
@@ -40,9 +46,9 @@ python -m pytest
 
 1. **Intake.** Run the public tests, then plant small faults to confirm that the tests can fail.
 2. **Rules.** Take the checkable rules from the threat model, plus any a language model suggests. A
-   rule is a property, or "this secret must not influence those outputs", which is checked on two
-   copies of the design that differ only in the secret.
-3. **Hunt.** Try to break each rule with random runs, then with two solvers. A suggested rule that
+   rule is a property, or "this secret must not influence those outputs", which compares two runs
+   that differ only in the secret.
+3. **Hunt.** Try to break each rule with ordinary runs, then with solvers. A suggested rule that
    ordinary runs break is a misreading and is dropped.
 4. **Mine.** Guess properties from ordinary runs and prove them. Guesses that the solver breaks show
    behavior that ordinary use never does. They are reported as unusual, never as a verdict.
@@ -50,6 +56,27 @@ python -m pytest
    change nothing in ordinary runs, are the cause.
 6. **Score.** Keep the properties that catch planted faults.
 7. **Judge.** Pack the evidence, replay all of it, and drop what fails.
+
+## How it copes with size
+
+- **Only the logic a rule depends on is solved.** In `crypto`, most rules need under 1,000 gates of
+  half a million.
+- **A secret is followed register by register** (`ward/flow.py`). The Ward finds the largest set of
+  registers that provably hold the same value whatever the secret is. If the outputs depend on
+  nothing else, that is a full proof. If they might, only the registers outside the set get a second
+  copy for the solver to search.
+- **The solver starts from states that ordinary runs reach** (`ward/hunt.py`), not only from reset.
+  A trigger that listens only after an encryption has finished is then a few cycles away.
+- **The solver can also keep a real run and choose only the data it carries** (`vary` in
+  `ward/hunt.py`). A trigger that waits for one value of the hash state nine rounds in is out of reach
+  of a plain search from reset (ABC gives up after about 15 cycles), but takes seconds once the run
+  already loads the block and starts the hash.
+- **Everything else is simulated on gates, 64 runs at a time** (`ward/gates.py`): locating the cause,
+  scoring rules, spotting conditions that never change.
+
+A violation found on gates counts only once Verilator shows it on the original source.
+
+## Replay
 
 Replay trusts nothing the package says about its own results. It rejects a claim when, for example,
 the stimulus works only for some power-up values, the property also fails on the public tests, a proof
@@ -69,17 +96,22 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/loop.py` | The whole run, stage by stage |
 | `ward/intake.py`, `ward/design.py` | Stage 1, and the design's inventory |
 | `ward/rules.py`, `ward/props.py` | Rules, and attaching them to a copy of the design |
-| `ward/stimulus.py`, `ward/sim.py`, `ward/formal.py` | Random runs, Verilator, SymbiYosys |
+| `ward/stimulus.py`, `ward/sim.py`, `ward/formal.py` | Ordinary runs, Verilator, SymbiYosys |
+| `ward/gates.py` | The design as gates: fast simulation, and ABC's solvers |
+| `ward/flow.py`, `ward/hunt.py`, `ward/decide.py` | Following secrets, searching from real states, and settling a rule |
 | `ward/mine.py`, `ward/model.py` | Where new rules come from |
-| `ward/probe.py`, `ward/localize.py` | Watching and switching off conditions, to find the cause |
+| `ward/localize.py` | Holding conditions at a value, to find the cause |
 | `ward/strength.py` | Scoring rules against planted faults |
 | `ward/evidence.py` | Evidence packages and their replay |
 
 ## Known limits
 
 - Without a checkable rule there is no quarantine, only a report of unusual behavior.
-- Designs are read with Yosys's own Verilog reader, with one clock and one active-high reset, and
-  the clock must have the same name in every module.
+- Designs are read with Yosys's own Verilog reader, with one clock and one reset, and the
+  clock must have the same name in every module.
 - Properties are simple clocked assertions, because open-source Yosys does not accept full SVA.
-- Mining covers modules that are used once.
-- Whole-design proofs will not scale to 40,000 lines; splitting by module is still to do.
+- Mining covers modules that are used once, and at most 6 of them.
+- Memories over 2,048 bits are cut out for proofs. That can hide a proof, never fake one.
+- Proofs that a secret stays private are replayed with the Ward's own method, not SymbiYosys.
+- Ordinary runs come from the public tests and random inputs. In a large design they leave most
+  conditions unvisited, so "never changed" is a weak lead there.

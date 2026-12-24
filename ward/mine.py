@@ -24,6 +24,7 @@ from ward.task import Task
 
 SUPPORT = 12  # times a condition must have been seen
 PER_TARGET = 6
+MODULES = 6
 
 
 @dataclass(frozen=True)
@@ -34,22 +35,33 @@ class Samples:
     follows: list[bool]  # whether the sample before is from the same run
 
 
-def sample(task: Task, design: Design, scope: Scope, runs: list[list[Cycle]]) -> Samples:
-    names = sorted(scope.widths)
-    total = sum(scope.widths.values())
-    watch = "{" + ", ".join(f"{scope.path}.{n}" for n in names) + "}"
-    values: dict[str, list[int]] = {n: [] for n in names}
+def sample(task: Task, design: Design, scopes: list[Scope],
+           runs: list[list[Cycle]]) -> list[Samples]:
+    """One simulation serves all modules, because building it is what takes time."""
+    fields = [(s, n, w) for s in scopes for n, w in sorted(s.widths.items())]
+    total = sum(w for _, _, w in fields)
+    watch = "{" + ", ".join(f"{s.path}.{n}" for s, n, _ in fields) + "}"
+    values: dict[tuple[str, str], list[int]] = {(s.module, n): [] for s, n, _ in fields}
     follows: list[bool] = []
     with Simulator(task, design, watch=watch, show=()) as sim:
         for cycles in runs:
             for index, row in enumerate(sim.run(cycles).outputs[1:]):
                 follows.append(index > 0)
                 shift = total
-                for name in names:
-                    shift -= scope.widths[name]
-                    word = row["ward_probe"] >> shift & (1 << scope.widths[name]) - 1
-                    values[name].append(word)
-    return Samples(values, follows)
+                for scope, name, width in fields:
+                    shift -= width
+                    values[scope.module, name].append(
+                        row["ward_probe"] >> shift & (1 << width) - 1)
+    return [Samples({n: values[s.module, n] for n in s.widths}, follows) for s in scopes]
+
+
+def relevant(task: Task, design: Design) -> list[Scope]:
+    """Modules used once that hold what the threat model names, best matches first."""
+    assets = {a for c in task.clauses for a in c.assets}
+    kept = {s.module: len(assets & (s.registers | s.outputs)) for s in design.scopes}
+    holding = {s.module for s in design.scopes if assets & s.registers}
+    scopes = [s for s in design.scopes if kept[s.module] and (s.module in holding or not holding)]
+    return sorted(scopes, key=lambda s: -kept[s.module])[:MODULES]
 
 
 def _mask(bits: Iterator[bool]) -> int:
@@ -99,15 +111,27 @@ def _guards(literals: dict[str, int], allowed: int, everything: int) -> list[tup
     return chosen
 
 
-def mine(task: Task, design: Design, scope: Scope, runs: list[list[Cycle]],
-         ) -> list[tuple[Property, int]]:
+def mine(task: Task, design: Design, runs: list[list[Cycle]]) -> list[tuple[Property, int]]:
     """Guesses, each with the number of samples that support it."""
-    samples = sample(task, design, scope, runs)
+    scopes = relevant(task, design)
+    if not scopes:
+        return []
+    return [guess for scope, samples in zip(scopes, sample(task, design, scopes, runs), strict=True)
+            for guess in _guess(task, design, scope, samples)]
+
+
+def _guess(task: Task, design: Design, scope: Scope,
+           samples: Samples) -> list[tuple[Property, int]]:
     assets = {a: c.id for c in reversed(task.clauses) for a in c.assets}
     now = _literals(scope, samples, task.clock)
     before = {text: where << 1 for text, where in now.items()}
     size = len(samples.follows)
     follows = _mask(iter(samples.follows))
+    awake = ""
+    if design.instant_reset and task.reset in scope.widths:
+        # Such a reset acts within the cycle, whatever the cycle before looked like.
+        awake = f"!({task.in_reset()}) && "
+        follows &= _mask(v != task.reset_active for v in samples.values[task.reset])
     found: list[tuple[Property, int]] = []
     targets = sorted((scope.registers | scope.outputs) & set(scope.widths))
     for target in targets:
@@ -147,7 +171,7 @@ def mine(task: Task, design: Design, scope: Scope, runs: list[list[Cycle]],
                 if where & ~seen == 0:
                     continue
                 seen |= where
-                when = f"$past({guard})" if clocked else guard
+                when = f"{awake}$past({guard})" if clocked else guard
                 name = f"mined_{scope.module}_{len(found)}"
                 found.append((Property(name, clause, scope.module, when, expect),
                               where.bit_count()))

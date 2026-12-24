@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ward.design import Design, inspect, read_command, yosys
+from ward.props import MODULE, blank_comments
 from ward.sim import Cycle, Simulator
 from ward.task import Task
 from ward.tools import ToolError
@@ -30,22 +32,63 @@ class Intake:
 SELECT = "ward_mutant"
 
 
-def make_mutants(task: Task, count: int, dest: Path, seed: int = 1) -> tuple[Task, int]:
+def make_mutants(task: Task, count: int, dest: Path, seed: int = 1,
+                 only: list[str] | None = None) -> tuple[Task, int]:
     """One copy of the design holding many small faults, chosen by an extra input.
 
     Value 0 selects none of them. One copy means one slow build however many faults
-    there are. Returns the copy and how many faults it holds.
+    there are. Returns the copy and how many faults it holds. `only` limits the modules.
     """
     width = count.bit_length()
-    yosys(
-        f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
-        "proc -norom; opt_clean; "
-        f"mutate -list {count} -seed {seed} -ctrl {SELECT} {width} 1 -o list.txt; "
-        "script list.txt; write_verilog -noattr -noparallelcase mutants.v",
-        dest,
-    )
+    where = " ".join(only or ())
+    # Some faults on memory ports trip an internal check of Yosys; other picks avoid them.
+    for attempt in range(3):
+        try:
+            yosys(
+                f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
+                "proc -norom; opt_clean; "
+                f"mutate -list {count} -seed {seed + attempt} -ctrl {SELECT} {width} 1 "
+                f"-o list.txt {where}; script list.txt; "
+                "write_verilog -noattr -noparallelcase mutants.v",
+                dest,
+            )
+            break
+        except ToolError:
+            if attempt == 2:
+                raise
+    _restore(task, dest / "mutants.v")
     made = sum(1 for line in (dest / "list.txt").read_text().splitlines() if line.strip())
     return task.with_rtl(task.top, (dest / "mutants.v",)), made
+
+
+def _restore(task: Task, written: Path) -> None:
+    """Put back the source of every module that holds no fault.
+
+    Yosys spells out lookup tables as long chains of comparisons, which costs gigabytes
+    when they are turned into gates again.
+    """
+    source: dict[str, str] = {}
+    for path in task.rtl_paths():
+        text = path.read_text(errors="replace")
+        if "`define" in text:
+            continue  # taken out of its file, a module could lose a macro
+        for match in MODULE.finditer(blank_comments(text)):
+            source[match[1]] = text[match.start() : match.end()]
+    # Small arrays as registers: Yosys wrote every reset of an element as its own write port.
+    small = re.compile(r"^(\s*reg \[\d+:0\] \S+ \[\d{1,2}:0\];)", re.M)
+    text = small.sub(r"(* mem2reg *)\1", written.read_text())
+    kept, position, restored = [], 0, False
+    for match in MODULE.finditer(blank_comments(text)):
+        if match[1] in source and SELECT not in match[0]:
+            kept.append(text[position : match.start()])
+            position, restored = match.end(), True
+    if not restored:
+        written.write_text(text)
+    else:
+        # All of them, because one may use another that Yosys renamed.
+        present = {m[1] for m in MODULE.finditer(blank_comments(text)) if SELECT in m[0]}
+        kept += [text[position:], *(body for name, body in source.items() if name not in present)]
+        written.write_text("\n".join(kept) + "\n")
 
 
 def pick(cycles: list[Cycle], **fixed: int) -> list[Cycle]:

@@ -122,7 +122,7 @@ def test_mined_properties_hold(clean: Task) -> None:
     cases = load_tests(clean)
     player = Player(clean, design, cases, 1)
     runs = [c.cycles for c in cases] + [player.run(200) for _ in range(12)]
-    guesses = sorted(mine(clean, design, design.scopes[0], runs), key=lambda g: -g[1])
+    guesses = sorted(mine(clean, design, runs), key=lambda g: -g[1])
     assert len(guesses) > 10
     assert check(clean, design, guesses[0][0], "prove", 10, 60).outcome == PROVEN
 

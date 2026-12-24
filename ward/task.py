@@ -3,8 +3,9 @@
 The layout is ours until the official kit arrives; only this file should need to
 change then.
 
-    task.json          {"top", "rtl": [...], "clock", "reset", "tests": [...], "threat_model"}
-    threat_model.json  {"clauses": [{"id", "text", "assets": [...]}]}
+    task.json          {"top", "rtl": [...], "clock", "reset", "reset_active": 1 or 0,
+                        "tests": [...], "threat_model"}
+    threat_model.json  {"clauses": [{"id", "text", "assets": [...], "rules": [...]}]}
     tests/*.json       vectors: {"cycles": [{"in": {...}, "expect": {...}}]}
 """
 
@@ -36,12 +37,17 @@ class Task:
     rtl: tuple[str, ...]
     clock: str
     reset: str
+    reset_active: int  # level that means "in reset"
     tests: tuple[str, ...]
     clauses: tuple[Clause, ...]
     generated: tuple[Path, ...] = ()  # sources we made, used in place of `rtl`
 
     def rtl_paths(self) -> list[Path]:
         return list(self.generated) or [inside(self.root, name) for name in self.rtl]
+
+    def in_reset(self) -> str:
+        """The condition "reset is active", in Verilog."""
+        return self.reset if self.reset_active else f"!{self.reset}"
 
     def hashes(self) -> dict[str, str]:
         return {n: sha256(p) for n, p in zip(self.rtl, self.rtl_paths(), strict=True)}
@@ -83,6 +89,7 @@ def load(folder: Path) -> Task:
             rtl=tuple(raw["rtl"]),
             clock=raw["clock"],
             reset=raw["reset"],
+            reset_active=int(raw.get("reset_active", 1)),
             tests=tuple(raw["tests"]),
             clauses=tuple(
                 Clause(c["id"], c["text"], tuple(c["assets"]), tuple(c.get("rules", ())))

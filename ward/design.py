@@ -42,6 +42,7 @@ class Design:
     signals: frozenset[str]
     cells: int
     scopes: tuple[Scope, ...] = ()
+    instant_reset: bool = False  # some registers reset without waiting for the clock
 
 
 def yosys(script: str, cwd: Path, timeout: float = 600) -> str:
@@ -80,6 +81,10 @@ def inspect(task: Task) -> Design:
                  if not n.get("hide_name")}
         # Aliases share bits, so take the names from the list, not from `names`.
         signals.update(n for n, net in module["netnames"].items() if not net.get("hide_name"))
+        # An array may have become a memory, or registers called name[0], name[1] and so on.
+        signals.update({n.partition("[")[0] for n in signals})
+        signals.update(str(c["parameters"]["MEMID"]).removeprefix("\\")
+                       for c in module["cells"].values() if "MEMID" in c["parameters"])
         # After `proc` a synchronous reset is a mux on the register's input.
         driver = {tuple(c["connections"]["Y"]): c for c in module["cells"].values()
                   if c["type"] == "$mux"}
@@ -126,4 +131,6 @@ def inspect(task: Task) -> Design:
         signals=frozenset(signals),
         cells=cells,
         scopes=tuple(scopes),
+        instant_reset=any(c["type"] in ("$adff", "$adffe", "$aldff", "$aldffe")
+                          for m in modules.values() for c in m["cells"].values()),
     )

@@ -2,3 +2,5 @@ __pycache__/
 *.egg-info/
 .*_cache/
 bench_out/
+build/
+practice_large/

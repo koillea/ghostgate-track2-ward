@@ -45,12 +45,12 @@ def read_witness(path: Path, inputs: set[str]) -> list[Cycle]:
     return cycles
 
 
-def _sby(task: Task, props: list[Property], mode: str, depth: int, timeout: int,
-         inputs: set[str], assume: str | None = None) -> Answer:
+def _sby(task: Task, prop: Property, mode: str, depth: int, timeout: int,
+         inputs: set[str]) -> Answer:
     with tempfile.TemporaryDirectory(prefix="ward-sby-") as tmp:
         cwd = Path(tmp).resolve()
-        files = attach(task, props, cwd, assume)
-        defines = " ".join(f"-DWARD_{p.id}" for p in props)
+        files = attach(task, [prop], cwd)
+        defines = f"-DWARD_{prop.id}"
         defines += " -DWARD_COVER" if mode == "cover" else ""
         names = " ".join(f.name for f in files)
         # In prove mode the two engines race: one is good at shallow failures, the other
@@ -59,7 +59,10 @@ def _sby(task: Task, props: list[Property], mode: str, depth: int, timeout: int,
         (cwd / "job.sby").write_text(
             f"[options]\nmode {mode}\ndepth {depth}\ntimeout {timeout}\n"
             f"[engines]\n{engines}"
-            f"[script]\nread_verilog -sv -formal {defines} {names}\nprep -top {task.top}\n"
+            f"[script]\nread_verilog -sv -formal {defines} {names}\n"
+            # Without outputs, everything the property does not depend on is dead logic.
+            f"hierarchy -check -top {task.top}\nproc\nflatten\ndelete -output o:*\n"
+            f"opt_clean -purge\nprep -top {task.top}\n"
             "[files]\n" + "\n".join(f.name for f in files) + "\n"
         )
         result = run(["sby", "-f", "job.sby"], cwd, timeout + 60)
@@ -80,15 +83,9 @@ def _sby(task: Task, props: list[Property], mode: str, depth: int, timeout: int,
 def check(task: Task, design: Design, prop: Property, mode: str, depth: int,
           timeout: int = 300) -> Answer:
     """`mode` is "prove" or "bmc"."""
-    return check_all(task, design, [prop], mode, depth, timeout)
-
-
-def check_all(task: Task, design: Design, props: list[Property], mode: str, depth: int,
-              timeout: int = 300, assume: str | None = None) -> Answer:
-    """All of `props` at once. `assume` must hold on the inputs in every cycle."""
     if mode not in ("prove", "bmc"):
         raise ValueError(f"unknown mode: {mode}")
-    answer = _sby(task, props, mode, depth, timeout, set(design.inputs) - {task.clock}, assume)
+    answer = _sby(task, prop, mode, depth, timeout, set(design.inputs) - {task.clock})
     passed = PROVEN if mode == "prove" else BOUNDED
     outcome = {"PASS": passed, "FAIL": FAILED}.get(answer.outcome, UNKNOWN)
     return Answer(outcome, answer.log, answer.cycles)
@@ -96,4 +93,4 @@ def check_all(task: Task, design: Design, props: list[Property], mode: str, dept
 
 def reachable(task: Task, prop: Property, depth: int, timeout: int = 300) -> bool:
     """Whether the property's `when` can ever hold; if not, it proves nothing."""
-    return _sby(task, [prop], "cover", depth, timeout, set()).outcome == "PASS"
+    return _sby(task, prop, "cover", depth, timeout, set()).outcome == "PASS"

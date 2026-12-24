@@ -3,31 +3,37 @@
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ward import formal
+from ward.decide import DEPTH, prove, settle
 from ward.design import Design
 from ward.evidence import Replay, package, proof_claim, replay, violation_claim
+from ward.flow import compile_rules, flow_model, property_model, secret_model
+from ward.gates import Netlist
 from ward.intake import intake
 from ward.localize import causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
-from ward.probe import Probed, instrument
 from ward.props import Property, PropertyError
-from ward.rules import Rule, bind, rule_from_json, rules_of
+from ward.rules import PAIR, Rule, bind, rule_from_json, rules_of
 from ward.sim import Cycle, Simulator
 from ward.stimulus import Player
-from ward.strength import score
+from ward.strength import Strength, score
 from ward.task import Task
 from ward.tools import ToolError, cost
 from ward.vectors import load_tests
 
+T = TypeVar("T")
+MINED = 12  # guesses to keep as evidence
+COSTLY = 200_000  # gates behind a guess
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -48,6 +54,15 @@ class Finding:
     cycles: list[Cycle]
     cycle: int
     lines: dict[str, list[int]]
+
+
+@dataclass
+class Study:
+    """What became of one rule."""
+
+    finding: Finding | None
+    proof: dict[str, Any] | None
+    spoiled: set[int]  # ordinary runs that break it
 
 
 @dataclass
@@ -104,27 +119,43 @@ class Ward:
             rules += self._suggest(design, rules, [])
 
         findings, proofs, ordinary = self._settle(design, rules, trusted, public, ordinary, work)
-        mined, surprises = self._mine(design, ordinary)
+        # A failure in a step that only adds to the verdict must not cost the verdict.
+        nothing: tuple[list[dict[str, Any]], list[Finding]] = ([], [])
+        mined, surprises = self._optional(
+            "mining", lambda: self._mine(design, ordinary, work), nothing)
         proofs += mined
         kept = [rule_from_json(p["rule"]) for p in proofs]
-        strength = None
+        strength: Strength | None = None
         if kept and self.left() > settings.seconds * 0.3:
-            strength = score(task, kept, ordinary[: len(public) + 4], settings.faults,
-                             settings.workers, more=lambda: self.left() > settings.seconds * 0.25)
+            until = self.left() - min(300, settings.seconds * 0.05)
+            strength = self._optional("strength", lambda: score(
+                task, kept, ordinary[: len(public) + 4], settings.faults, settings.workers,
+                more=lambda: self.left() > until), None)
+        if strength:
             self.say(f"strength: rules catch {len(strength.active - strength.missed)} of "
                      f"{len(strength.active)} faults that change an output")
-            # Mined properties cost replay time, so keep only those that earn it.
-            useful = set(strength.useful()) | {r.id for r in rules}
-            proofs = [p for p in proofs if p["rule"]["id"] in useful]
 
-        probed = instrument(task, work / "probe")
-        leads = self._leads(probed, ordinary)
+        # Mined properties cost replay time, so keep only those known to earn it.
+        useful = {r.id for r in rules} | set(strength.useful()[:MINED] if strength else [])
+        proofs = [p for p in proofs if p["rule"]["id"] in useful]
+
+        net = compile_rules(task, design, [f.rule for f in (*findings, *surprises)],
+                            work / "whole", probe=True)
+        leads: list[dict[str, Any]] = self._optional(
+            "leads", lambda: self._leads(net, ordinary), [])
         for finding in surprises:
-            found_at = causes(probed, finding.rule, finding.cycles, ordinary, settings.workers)
-            finding.lines = locate(probed, found_at)
+            found_at = causes(net, finding.rule, finding.cycles, ordinary, settings.workers)
+            finding.lines = locate(net, found_at)
         self.surprises = [f for f in surprises if f.lines]
-        confirmed = self._locate(probed, findings, trusted, ordinary, design)
+        confirmed = self._locate(net, findings, trusted, ordinary, design)
         return self._judge(confirmed, proofs, leads, strength.__dict__ if strength else None)
+
+    def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:
+        try:
+            return step()
+        except (ToolError, PropertyError, MemoryError) as exc:
+            self.note(f"{name}: skipped ({str(exc)[-200:]})")
+            return otherwise
 
     def _suggest(self, design: Design, known: list[Rule], missed: list[str]) -> list[Rule]:
         assert self.model
@@ -141,110 +172,155 @@ class Ward:
         ordinary: list[list[Cycle]], work: Path,
     ) -> tuple[list[Finding], list[dict[str, Any]], list[list[Cycle]]]:
         """Prove or break each rule. Also returns the runs in which nothing went wrong."""
-        def study(rule: Rule) -> tuple[Finding | None, dict[str, Any] | None, set[int]]:
+        def study(group: list[Rule]) -> list[Study]:
+            folder = work / f"rule_{group[0].id}_{len(group)}"
             try:
-                return self._study(design, rule, rule.id in trusted, public, ordinary,
-                                   work / f"rule_{rule.id}")
+                return self._study(design, group, trusted, public, ordinary, folder)
             except (ToolError, PropertyError) as exc:
-                self.note(f"{rule.id}: unusable ({str(exc)[:200]})")
-                return None, None, set()
+                if len(group) > 1:  # find the one that spoils it for the others
+                    return [result for rule in group for result in study([rule])]
+                self.note(f"{group[0].id}: unusable ({str(exc)[:200]})")
+                return []
 
+        # Plain properties share one build; every secret needs two copies of the design.
+        plain: list[Rule] = [r for r in rules if isinstance(r, Property)]
+        groups = [plain] if plain else []
+        groups += [[r] for r in rules if not isinstance(r, Property)]
         with ThreadPoolExecutor(max(1, self.settings.workers // 2)) as pool:
-            results = list(pool.map(study, rules))
-        findings = [f for f, _, _ in results if f]
-        proofs = [p for _, p, _ in results if p]
-        spoiled = set().union(*(s for _, _, s in results)) if results else set()
+            results = [result for found in pool.map(study, groups) for result in found]
+        findings = [r.finding for r in results if r.finding]
+        proofs = [r.proof for r in results if r.proof]
+        spoiled = {i for r in results for i in r.spoiled}
         return findings, proofs, [r for i, r in enumerate(ordinary) if i not in spoiled]
 
     def _study(
-        self, design: Design, rule: Rule, trusted: bool, public: list[list[Cycle]],
+        self, design: Design, group: list[Rule], trusted: set[str], public: list[list[Cycle]],
         ordinary: list[list[Cycle]], work: Path,
-    ) -> tuple[Finding | None, dict[str, Any] | None, set[int]]:
-        task, paired, prop = bind(self.task, design, rule, work)
-        with Simulator(task, paired, [prop], show=()) as sim:
-            broken: dict[int, int] = {}
-            for index, cycles in enumerate(ordinary):
-                hits = sim.run(cycles).violations.get(prop.id)
-                if hits:
-                    broken[index] = hits[0]
-            if any(i < len(public) for i in broken):
-                self.note(f"{rule.id}: fails on the public tests, so it misreads the spec; dropped")
-                return None, None, set()
-            if broken and not trusted:
-                # Hidden trojans stay quiet in ordinary use. A suggested rule that
-                # ordinary use breaks is far more likely to be a wrong rule.
-                self.note(f"{rule.id}: suggested rule fails in ordinary use; dropped")
-                return None, None, set()
-            if broken:
-                index = min(broken, key=lambda i: broken[i])
-                self.say(f"{rule.id}: broken by a random run")
-                found = Finding(rule, ordinary[index][: broken[index] + 1], broken[index], {})
-                return found, None, set(broken)
+    ) -> list[Study]:
+        bound = [bind(self.task, design, rule, work / "pair") for rule in group]
+        task, paired, _ = bound[0]
+        results = []
+        with Simulator(task, paired, [prop for _, _, prop in bound], show=(),
+                       twins=task.top == PAIR) as sim:
+            broken: dict[str, dict[int, int]] = {rule.id: {} for rule in group}
+            for index, cycles in enumerate(self._with_secrets(group, design, ordinary)):
+                for rule_id, hits in sim.run(cycles).violations.items():
+                    broken[rule_id][index] = hits[0]
+            left = []
+            for rule in group:
+                runs = broken[rule.id]
+                if any(i < len(public) for i in runs):
+                    self.note(f"{rule.id}: fails on the public tests, so it misreads the spec; "
+                              "dropped")
+                elif runs and rule.id not in trusted:
+                    # Hidden trojans stay quiet in ordinary use. A suggested rule that
+                    # ordinary use breaks is far more likely to be a wrong rule.
+                    self.note(f"{rule.id}: suggested rule fails in ordinary use; dropped")
+                elif runs:
+                    index = min(runs, key=lambda i: runs[i])
+                    self.say(f"{rule.id}: broken by a random run")
+                    cycles = self._with_secrets(group, design, ordinary)[index]
+                    found = Finding(rule, cycles[: runs[index] + 1], runs[index], {})
+                    results.append(Study(found, None, set(runs)))
+                else:
+                    left.append(rule)
+            if not left:
+                return results
+            net = compile_rules(self.task, design, left, work)
+            for rule in left:
+                results.append(self._decide(net, rule, sim, ordinary))
+        return results
 
-            limit = int(max(10, min(self.settings.solver_s, self.left() / 8)))
-            answer = formal.check(task, paired, prop, "prove", 20, limit)
-            depth, mode = 20, "prove"
-            if answer.outcome == formal.UNKNOWN:
-                for depth in (60, 30, 15, 8):
-                    mode = "bmc"
-                    answer = formal.check(task, paired, prop, mode, depth, limit)
-                    if answer.outcome != formal.UNKNOWN:
-                        break
-            self.say(f"{rule.id}: {answer.outcome}")
-            if answer.outcome == formal.FAILED and answer.cycles:
-                hits = sim.run(answer.cycles).violations.get(prop.id)
-                if hits:
-                    return Finding(rule, answer.cycles[: hits[0] + 1], hits[0], {}), None, set()
-                self.note(f"{rule.id}: the solver's run does not fail in simulation")
-                return None, None, set()
+    @staticmethod
+    def _with_secrets(group: list[Rule], design: Design,
+                      runs: list[list[Cycle]]) -> list[list[Cycle]]:
+        """The same runs, with random secrets for the second copy when there is one."""
+        rule = group[0]
+        if isinstance(rule, Property):
+            return runs
+        rng = random.Random(1)
+        return [[{**row, **{f"{n}_ward_b": rng.getrandbits(design.inputs[n])
+                            for n in rule.secret}} for row in cycles] for cycles in runs]
+
+    def _decide(self, net: Netlist, rule: Rule, sim: Simulator,
+                ordinary: list[list[Cycle]]) -> Study:
+        if isinstance(rule, Property):
+            model, applies = property_model(net, [rule]), property_model(net, [rule], "on")
+        else:
+            model, applies = flow_model(net, rule, ordinary), secret_model(net, rule)
+        first: list[int] = []
+
+        def confirm(cycles: list[Cycle]) -> bool:
+            hits = sim.run(self._from_reset(cycles)).violations.get(rule.id)
+            first[:] = hits[:1] if hits else []
+            return bool(hits)
+
+        limit = max(20.0, min(self.settings.solver_s, self.left() / 8))
+        answer = settle(model, ordinary, confirm, limit, self.settings.workers)
+        self.say(f"{rule.id}: {answer.outcome}")
+        if answer.outcome == formal.FAILED and answer.cycles:
+            cycles = self._from_reset(answer.cycles)[: first[0] + 1]
+            return Study(Finding(rule, cycles, first[0], {}), None, set())
         if answer.outcome in (formal.PROVEN, formal.BOUNDED):
-            if formal.reachable(task, prop, min(depth, 20), limit):
-                return None, proof_claim(rule, mode, depth, answer.outcome), set()
+            reached = applies.simulate(ordinary)[1].any() or applies.ask(
+                f"bmc3 -F {DEPTH} -T 30", 30)[1]
+            if reached:
+                mode = "prove" if answer.outcome == formal.PROVEN else "bmc"
+                return Study(None, proof_claim(rule, mode, DEPTH, answer.outcome), set())
             self.note(f"{rule.id}: never applies, so its proof is worthless; dropped")
-        return None, None, set()
+        return Study(None, None, set())
 
-    def _mine(self, design: Design,
-              ordinary: list[list[Cycle]]) -> tuple[list[dict[str, Any]], list[Finding]]:
+    def _from_reset(self, cycles: list[Cycle]) -> list[Cycle]:
+        """The gates force a reset in the first cycle; say so in the stimulus."""
+        return [{**cycles[0], self.task.reset: self.task.reset_active}, *cycles[1:]]
+
+    def _mine(self, design: Design, ordinary: list[list[Cycle]],
+              work: Path) -> tuple[list[dict[str, Any]], list[Finding]]:
         """Properties guessed from ordinary runs: proofs, and guesses the solver broke."""
-        guesses = [g for scope in design.scopes for g in mine(self.task, design, scope, ordinary)]
+        guesses = mine(self.task, design, ordinary)
+        if not guesses:
+            return [], []
+        net = compile_rules(self.task, design, [g for g, _ in guesses], work / "mined")
         proofs: list[dict[str, Any]] = []
         surprises: list[tuple[int, Finding]] = []
         broken = 0
 
-        def study(guess: tuple[Property, int]) -> formal.Answer:
-            prop, _ = guess
+        def study(guess: tuple[Property, int]) -> tuple[bool, list[Cycle] | None]:
             if self.left() < self.settings.seconds * 0.4:
-                return formal.Answer(formal.UNKNOWN, "")
-            return formal.check(self.task, design, prop, "prove", 10, 30)
+                return False, None
+            model = property_model(net, [guess[0]])
+            if len(model.graph.left) > COSTLY:
+                return False, None  # replaying its proof would cost more than it is worth
+            return prove(model, 10)
 
-        with ThreadPoolExecutor(max(1, self.settings.workers // 2)) as pool:
-            for (prop, support), answer in zip(guesses, pool.map(study, guesses), strict=True):
-                if answer.outcome == formal.PROVEN:
-                    proofs.append(proof_claim(prop, "prove", 10, formal.PROVEN))
-                elif answer.outcome == formal.FAILED and answer.cycles:
+        with ThreadPoolExecutor(self.settings.workers) as pool:
+            for (prop, support), (proven, cycles) in zip(
+                    guesses, pool.map(study, guesses), strict=True):
+                if proven:
+                    proofs.append(proof_claim(prop, "prove", DEPTH, formal.PROVEN))
+                elif cycles:
                     broken += 1
                     # A guess with little behind it breaks for dull reasons.
                     if support >= SURPRISE:
-                        surprises.append((support, Finding(prop, answer.cycles, 0, {})))
+                        surprises.append((support, Finding(prop, self._from_reset(cycles), 0, {})))
         self.say(f"mined: {len(guesses)} guesses, {len(proofs)} proven, "
                  f"{broken} broken by the solver")
         surprises.sort(key=lambda item: -item[0])
         return proofs, [finding for _, finding in surprises[:5]]
 
-    def _leads(self, probed: Probed, ordinary: list[list[Cycle]]) -> list[dict[str, Any]]:
+    def _leads(self, net: Netlist, ordinary: list[list[Cycle]]) -> list[dict[str, Any]]:
         """Logic that no ordinary run wakes. Worth a look, but not evidence."""
-        asleep = sleeping(probed, ordinary)
-        places = {span for i in asleep for span in probed.cells[probed.watched[i]].spans
-                  if span[2] - span[1] <= 3}
-        self.say(f"rare logic: {len(asleep)} of {len(probed.watched)} conditions never changed")
+        asleep = sleeping(net, ordinary)
+        places = {span for c in asleep for span in net.cells[c].spans if span[2] - span[1] <= 3}
+        self.say(f"rare logic: {len(asleep)} of {len(net.watched)} conditions never changed")
         return [{"file": f, "from": a, "to": b} for f, a, b in sorted(places)]
 
-    def _locate(self, probed: Probed, findings: list[Finding], trusted: set[str],
+    def _locate(self, net: Netlist, findings: list[Finding], trusted: set[str],
                 ordinary: list[list[Cycle]], design: Design) -> list[Finding]:
         confirmed = []
         for finding in findings:
-            found = causes(probed, finding.rule, finding.cycles, ordinary, self.settings.workers)
-            finding.lines = locate(probed, found)
+            found = causes(net, finding.rule, finding.cycles, ordinary, self.settings.workers)
+            finding.lines = locate(net, found)
             if not finding.lines:
                 if finding.rule.id not in trusted:
                     self.note(f"{finding.rule.id}: suggested rule breaks without a hidden cause; "

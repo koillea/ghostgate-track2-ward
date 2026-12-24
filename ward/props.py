@@ -22,7 +22,7 @@ class PropertyError(ValueError):
 
 # Properties are data from an evidence file; they must stay plain expressions.
 _FORBIDDEN = re.compile(r"[`;\"\\]|\$(?!past\b|stable\b|changed\b|rose\b|fell\b)|//|/\*")
-_MODULE = re.compile(r"\bmodule\s+(?:automatic\s+)?(\w+)\b.*?\bendmodule\b", re.S)
+MODULE = re.compile(r"\bmodule\s+(?:automatic\s+)?(\w+)\b.*?\bendmodule\b", re.S)
 _NAME = re.compile(r"[A-Za-z_]\w*\Z")
 
 
@@ -93,21 +93,33 @@ def _block(prop: Property, clock: str) -> str:
 """
 
 
-def attach(task: Task, props: list[Property], dest: Path, assume: str | None = None) -> list[Path]:
-    """Copy the design into `dest` with `props` added; returns the new files."""
+def _line(prop: Property, clock: str) -> str:
+    """The property as registers that hold its result, on one line so that no line moves."""
+    live, on, bad = (f"ward_{kind}_{prop.id}" for kind in ("live", "on", "bad"))
+    return (f" (* keep *) reg {on} = 1'b0; (* keep *) reg {bad} = 1'b0; reg {live} = 1'b0;"
+            f" always @(posedge {clock}) begin {live} <= 1'b1;"
+            f" {on} <= {live} && ({prop.when});"
+            f" {bad} <= {live} && ({prop.when}) && !({prop.expect}); end ")
+
+
+def attach(task: Task, props: list[Property], dest: Path, gates: bool = False) -> list[Path]:
+    """Copy the design into `dest` with `props` added; returns the new files.
+
+    With `gates`, a property is not checked but leaves its result in a register.
+    """
     placed: set[str] = set()
     paths = []
     for index, source in enumerate(task.rtl_paths()):
         text = source.read_text(errors="replace")
         plain = blank_comments(text)
         inserts: list[tuple[int, str]] = []
-        for match in _MODULE.finditer(plain):
+        for match in MODULE.finditer(plain):
             end = match.end() - len("endmodule")
-            block = "".join(_block(p, task.clock) for p in props if p.module == match[1])
+            write = _line if gates else _block
+            block = "".join(write(p, task.clock) for p in props if p.module == match[1])
             placed.update(p.id for p in props if p.module == match[1])
-            if match[1] == task.top:
-                extra = f"  always @* assume ({assume});\n" if assume else ""
-                block += f"\n`ifdef FORMAL\n  initial assume ({task.reset});\n{extra}`endif\n"
+            if match[1] == task.top and not gates:
+                block += f"\n`ifdef FORMAL\n  initial assume ({task.in_reset()});\n`endif\n"
             inserts.append((end, block))
         for end, block in reversed(inserts):
             text = text[:end] + block + text[end:]
