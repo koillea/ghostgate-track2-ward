@@ -127,8 +127,8 @@ def locate(probed: Probed, found: list[int]) -> dict[str, list[int]]:
         lines |= own if name in goals else own - elsewhere
     switched = {(m, b) for m, c in goals for b in probed.cells[m, c].outputs}
     for name, cell in probed.cells.items():
-        # A multiplexer carries the lines of the whole `if` or `case` around it.
-        if name in chosen or "mux" in cell.type:
+        # These come from an `if` or `case` and carry the lines of all of it.
+        if name in chosen or name[1].startswith("$procmux"):
             continue
         if any((name[0], b) in switched for b in cell.inputs):
             lines |= _tight(cell)

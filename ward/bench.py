@@ -30,7 +30,8 @@ def grade(answer: dict[str, list[int]] | None, report: dict[str, Any]) -> dict[s
     noticed: Lines = set().union(*(_lines(u["lines"]) for u in report["unusual_behavior"]))
     hit = len(truth & found)
     strength = report.get("strength")
-    caught = strength and f"{strength['visible'] - strength['visible_missed']}/{strength['visible']}"
+    seen = strength["visible"] if strength else 0
+    caught = f"{seen - strength['visible_missed']}/{seen}" if strength else None
     return {
         "right": (report["verdict"] == "quarantine") == bool(answer) and report["evidence_replays"],
         "verdict": report["verdict"],

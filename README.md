@@ -9,7 +9,19 @@ stated security rule.** Everything else is a lead.
 
 ## Status
 
-Milestone 1 of 7: intake and evidence replay. The Ward does not look for trojans yet.
+The full loop runs unattended on the practice designs. It has not met the official kit, a design of
+contest size, a gate-level netlist, or a real language model yet.
+
+| Practice design | What is in it |
+| --- | --- |
+| `regvault` | Key register block: clean, harmlessly changed, 1 trojan |
+| `spn` | Block cipher: clean, harmlessly changed, 2 trojans |
+| `guard` | Debug access guard: clean, harmlessly changed, 2 trojans |
+| `chip` | Three modules in three files: clean, 1 trojan in the wiring |
+
+These trojans were written alongside the Ward, so scores on them say that it works, not how it will
+do against trojans it has never seen. Answers are in `practice/answers.json`; only `ward/bench.py`
+reads them.
 
 ## Use
 
@@ -17,37 +29,57 @@ Needs Python 3.11 or later, a C++ compiler, and [OSS CAD Suite](https://github.c
 on `PATH` (Yosys, SymbiYosys, Verilator).
 
 ```
-python -m ward intake practice/regvault/clean
-python -m ward replay practice/regvault/trojaned package.json
+python -m ward run practice/spn/trojan_leak out     # writes out/package.json and out/report.json
+python -m ward replay practice/spn/trojan_leak out/package.json
+python -m ward intake practice/spn/clean
+python -m ward.bench                                # every practice design, scored
 python -m pytest
 ```
 
-`intake` lists the design's registers, runs the public tests, then plants small faults to confirm
-that the tests can fail. A test suite that passes on every broken copy is reported as a problem.
+## How it decides
 
-`replay` reruns every claim from the design files and trusts nothing the package says about its own
-results. It rejects a claim when, for example:
+1. **Intake.** Run the public tests, then plant small faults to confirm that the tests can fail.
+2. **Rules.** Take the checkable rules from the threat model, plus any a language model suggests. A
+   rule is a property, or "this secret must not influence those outputs", which is checked on two
+   copies of the design that differ only in the secret.
+3. **Hunt.** Try to break each rule with random runs, then with two solvers. A suggested rule that
+   ordinary runs break is a misreading and is dropped.
+4. **Mine.** Guess properties from ordinary runs and prove them. Guesses that the solver breaks show
+   behavior that ordinary use never does. They are reported as unusual, never as a verdict.
+5. **Locate.** Hold each one-bit condition at a fixed value. The ones that remove the violation, and
+   change nothing in ordinary runs, are the cause.
+6. **Score.** Keep the properties that catch planted faults.
+7. **Judge.** Pack the evidence, replay all of it, and drop what fails.
 
-- the evidence was made for different files
-- the stimulus does not break the property, breaks it at another cycle, or does so only for some
-  power-up values
-- the property also fails on the public tests, so it misreads the spec
-- a proof does not hold, never applies, or is a bounded check labelled as a proof
-- a certificate leaves a threat-model clause without a proof
+Replay trusts nothing the package says about its own results. It rejects a claim when, for example,
+the stimulus works only for some power-up values, the property also fails on the public tests, a proof
+never applies, or a bounded check is labelled as a proof.
+
+## Language model
+
+Set `WARD_MODEL_URL`, `WARD_MODEL_NAME` and, if needed, `WARD_MODEL_KEY` for any gateway that speaks
+the chat-completions format. Without them the Ward runs with no model. In the practice designs the
+threat models come with checkable rules; in the contest, writing those from prose is the model's job.
 
 ## Layout
 
 | Path | What it does |
 | --- | --- |
 | `ward/task.py` | Reads the task folder. The format is ours until the official kit arrives |
-| `ward/intake.py` | Stage 1: inventory, public tests, planted faults |
+| `ward/loop.py` | The whole run, stage by stage |
+| `ward/intake.py`, `ward/design.py` | Stage 1, and the design's inventory |
+| `ward/rules.py`, `ward/props.py` | Rules, and attaching them to a copy of the design |
+| `ward/stimulus.py`, `ward/sim.py`, `ward/formal.py` | Random runs, Verilator, SymbiYosys |
+| `ward/mine.py`, `ward/model.py` | Where new rules come from |
+| `ward/probe.py`, `ward/localize.py` | Watching and switching off conditions, to find the cause |
+| `ward/strength.py` | Scoring rules against planted faults |
 | `ward/evidence.py` | Evidence packages and their replay |
-| `ward/props.py` | Properties, and attaching them to a copy of the design |
-| `ward/sim.py`, `ward/formal.py` | Verilator and SymbiYosys |
-| `practice/regvault/` | One small design: clean, trojaned, and harmlessly changed |
 
 ## Known limits
 
-- Designs are read with Yosys's own Verilog reader, with one clock and one active-high reset.
-- The location in a finding is checked to exist, not to be the cause. That comes with the localizer.
-- `regvault` is a test of the tools, not a hard trojan. Its answer is in this repository.
+- Without a checkable rule there is no quarantine, only a report of unusual behavior.
+- Designs are read with Yosys's own Verilog reader, with one clock and one active-high reset, and
+  the clock must have the same name in every module.
+- Properties are simple clocked assertions, because open-source Yosys does not accept full SVA.
+- Mining covers modules that are used once.
+- Whole-design proofs will not scale to 40,000 lines; splitting by module is still to do.
