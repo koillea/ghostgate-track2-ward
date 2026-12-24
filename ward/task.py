@@ -26,6 +26,7 @@ class Clause:
     id: str
     text: str
     assets: tuple[str, ...]
+    rules: tuple[dict[str, Any], ...] = ()  # checkable form, when someone has written one
 
 
 @dataclass(frozen=True)
@@ -37,16 +38,17 @@ class Task:
     reset: str
     tests: tuple[str, ...]
     clauses: tuple[Clause, ...]
+    generated: tuple[Path, ...] = ()  # sources we made, used in place of `rtl`
 
     def rtl_paths(self) -> list[Path]:
-        return [inside(self.root, name) for name in self.rtl]
+        return list(self.generated) or [inside(self.root, name) for name in self.rtl]
 
     def hashes(self) -> dict[str, str]:
         return {n: sha256(p) for n, p in zip(self.rtl, self.rtl_paths(), strict=True)}
 
-    def with_rtl(self, root: Path, rtl: tuple[str, ...]) -> Task:
-        """The same task, pointed at other sources (used for mutants)."""
-        return replace(self, root=root, rtl=rtl)
+    def with_rtl(self, top: str, files: tuple[Path, ...]) -> Task:
+        """The same task, built from sources we generated."""
+        return replace(self, top=top, generated=files)
 
 
 def sha256(path: Path) -> str:
@@ -83,7 +85,8 @@ def load(folder: Path) -> Task:
             reset=raw["reset"],
             tests=tuple(raw["tests"]),
             clauses=tuple(
-                Clause(c["id"], c["text"], tuple(c["assets"])) for c in model["clauses"]
+                Clause(c["id"], c["text"], tuple(c["assets"]), tuple(c.get("rules", ())))
+                for c in model["clauses"]
             ),
         )
     except (KeyError, TypeError) as exc:

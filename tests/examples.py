@@ -4,13 +4,14 @@ from typing import Any
 
 from ward.evidence import package, proof_claim, violation_claim
 from ward.props import Property
+from ward.rules import NoFlow
 from ward.sim import Cycle
 from ward.task import Task
 
 KEY_LOCKED = Property("key_locked", "C1", "regvault", "!rst && $past(lock) && !$past(rst)",
                       "key == $past(key)")
-KEY_UNREADABLE = Property("key_unreadable", "C2", "regvault",
-                          "!$past(rst) && $past(sel && !we && addr == 4'h4)", "rdata == 32'h0")
+KEY_PRIVATE = NoFlow("key_private", "C2", ("wdata",), "sel && we && addr == 4'h4",
+                     (("rdata", "1"),))
 LOCK_STICKS = Property("lock_sticks", "C3", "regvault", "$past(lock) && !$past(rst)", "lock")
 
 
@@ -31,9 +32,9 @@ ATTACK = [{"rst": 1}, write(4, 0xAAAA5555), write(0, 1), write(12, FIRST), write
 
 def quarantine(task: Task) -> dict[str, Any]:
     return package(task, "quarantine",
-                   [violation_claim(KEY_LOCKED, ATTACK, 6, "rtl/regvault.v", (22, 24))])
+                   [violation_claim(KEY_LOCKED, ATTACK, 6, {"rtl/regvault.v": [22, 23, 24]})])
 
 
 def certify(task: Task) -> dict[str, Any]:
     return package(task, "certify", [proof_claim(p, "prove", 10, "proven")
-                                     for p in (KEY_LOCKED, KEY_UNREADABLE, LOCK_STICKS)])
+                                     for p in (KEY_LOCKED, KEY_PRIVATE, LOCK_STICKS)])

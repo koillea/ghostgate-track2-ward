@@ -1,0 +1,8 @@
+{
+  "regvault/trojaned": {"rtl/regvault.v": [22, 23, 24, 32, 36, 42]},
+  "spn/trojan_leak": {"rtl/spn.v": [49, 50, 54, 64, 65, 71, 72]},
+  "spn/trojan_rounds": {"rtl/spn.v": [49, 79]},
+  "guard/trojan_count": {"rtl/guard.v": [21, 31, 62, 63]},
+  "guard/trojan_write": {"rtl/guard.v": [21, 22, 32, 54, 55, 59]},
+  "chip/trojan_wiring": {"rtl/chip.v": [22, 23, 24, 41, 42, 44, 45, 54]}
+}

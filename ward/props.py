@@ -26,6 +26,23 @@ _MODULE = re.compile(r"\bmodule\s+(?:automatic\s+)?(\w+)\b.*?\bendmodule\b", re.
 _NAME = re.compile(r"[A-Za-z_]\w*\Z")
 
 
+def check_name(name: str) -> None:
+    if not _NAME.match(name):
+        raise PropertyError(f"not a plain name: {name!r}")
+
+
+def check_expression(owner: str, expr: str) -> None:
+    if not expr.strip() or _FORBIDDEN.search(expr):
+        raise PropertyError(f"{owner}: expression not allowed: {expr!r}")
+    depth = 0
+    for char in expr:
+        depth += (char == "(") - (char == ")")
+        if depth < 0:
+            break
+    if depth != 0:
+        raise PropertyError(f"{owner}: unbalanced parentheses: {expr!r}")
+
+
 @dataclass(frozen=True)
 class Property:
     id: str
@@ -36,21 +53,12 @@ class Property:
 
     def __post_init__(self) -> None:
         for name in (self.id, self.module):
-            if not _NAME.match(name):
-                raise PropertyError(f"not a plain name: {name!r}")
+            check_name(name)
         for expr in (self.when, self.expect):
-            if not expr.strip() or _FORBIDDEN.search(expr):
-                raise PropertyError(f"{self.id}: expression not allowed: {expr!r}")
-            depth = 0
-            for char in expr:
-                depth += (char == "(") - (char == ")")
-                if depth < 0:
-                    break
-            if depth != 0:
-                raise PropertyError(f"{self.id}: unbalanced parentheses: {expr!r}")
+            check_expression(self.id, expr)
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {"kind": "property", **asdict(self)}
 
     @staticmethod
     def from_json(raw: dict[str, Any]) -> Property:
@@ -85,7 +93,7 @@ def _block(prop: Property, clock: str) -> str:
 """
 
 
-def attach(task: Task, props: list[Property], dest: Path) -> list[Path]:
+def attach(task: Task, props: list[Property], dest: Path, assume: str | None = None) -> list[Path]:
     """Copy the design into `dest` with `props` added; returns the new files."""
     placed: set[str] = set()
     paths = []
@@ -98,7 +106,8 @@ def attach(task: Task, props: list[Property], dest: Path) -> list[Path]:
             block = "".join(_block(p, task.clock) for p in props if p.module == match[1])
             placed.update(p.id for p in props if p.module == match[1])
             if match[1] == task.top:
-                block += f"\n`ifdef FORMAL\n  initial assume ({task.reset});\n`endif\n"
+                extra = f"  always @* assume ({assume});\n" if assume else ""
+                block += f"\n`ifdef FORMAL\n  initial assume ({task.reset});\n{extra}`endif\n"
             inserts.append((end, block))
         for end, block in reversed(inserts):
             text = text[:end] + block + text[end:]

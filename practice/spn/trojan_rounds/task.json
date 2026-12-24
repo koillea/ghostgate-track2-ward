@@ -1,0 +1,13 @@
+{
+  "top": "spn",
+  "rtl": [
+    "rtl/spn.v"
+  ],
+  "clock": "clk",
+  "reset": "rst",
+  "tests": [
+    "tests/kat.json",
+    "tests/second_key.json"
+  ],
+  "threat_model": "threat_model.json"
+}

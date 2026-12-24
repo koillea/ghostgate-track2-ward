@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ward.design import Design, inspect, read_command, yosys
-from ward.sim import Simulator
+from ward.sim import Cycle, Simulator
 from ward.task import Task
 from ward.tools import ToolError
 from ward.vectors import TestCase, load_tests, mismatches
@@ -38,13 +38,19 @@ def make_mutants(task: Task, count: int, dest: Path, seed: int = 1) -> tuple[Tas
     """
     width = count.bit_length()
     yosys(
-        f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; proc; flatten; "
-        f"opt_clean; mutate -list {count} -seed {seed} -ctrl {SELECT} {width} 1 -o list.txt; "
+        f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
+        "proc -norom; opt_clean; "
+        f"mutate -list {count} -seed {seed} -ctrl {SELECT} {width} 1 -o list.txt; "
         "script list.txt; write_verilog -noattr -noparallelcase mutants.v",
         dest,
     )
     made = sum(1 for line in (dest / "list.txt").read_text().splitlines() if line.strip())
-    return task.with_rtl(dest, ("mutants.v",)), made
+    return task.with_rtl(task.top, (dest / "mutants.v",)), made
+
+
+def pick(cycles: list[Cycle], **fixed: int) -> list[Cycle]:
+    """The same run with some inputs held at a value throughout."""
+    return [{**row, **fixed} for row in cycles]
 
 
 def _caught(task: Task, cases: list[TestCase], count: int, dest: Path) -> tuple[int, int]:
@@ -55,8 +61,7 @@ def _caught(task: Task, cases: list[TestCase], count: int, dest: Path) -> tuple[
 
     def noticed(sim: Simulator, choice: int) -> bool:
         return any(
-            mismatches(sim, replace(c, cycles=[{**row, SELECT: choice} for row in c.cycles]))
-            for c in cases
+            mismatches(sim, replace(c, cycles=pick(c.cycles, **{SELECT: choice}))) for c in cases
         )
 
     with Simulator(broken, inspect(broken)) as sim:

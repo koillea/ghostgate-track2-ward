@@ -42,12 +42,8 @@ def _change(**values: Any) -> Callable[[Pack], None]:
     return lambda pack: pack["claims"][0].update(values)
 
 
-def _location(**values: Any) -> Callable[[Pack], None]:
-    return lambda pack: pack["claims"][0]["location"].update(values)
-
-
 def _prop(**values: Any) -> Callable[[Pack], None]:
-    return lambda pack: pack["claims"][0]["property"].update(values)
+    return lambda pack: pack["claims"][0]["rule"].update(values)
 
 
 @pytest.mark.parametrize(("breakage", "reason"), [
@@ -58,12 +54,13 @@ def _prop(**values: Any) -> Callable[[Pack], None]:
     (_change(stimulus=[{"rst": 1}, {"addr": 16}]), "does not fit"),
     (_change(cycle=5), "first fails at cycle 6, not 5"),
     (_change(kind="opinion"), "unknown kind"),
-    (_location(file="rtl/other.v"), "not a design file"),
-    (_location(to=9999), "outside the file"),
+    (_change(location={"rtl/other.v": [1]}), "not a design file"),
+    (_change(location={"rtl/regvault.v": [9999]}), "outside the file"),
     (_prop(clause="C9"), "no such threat-model clause"),
     (_prop(module="nothing"), "no such module"),
     (_prop(expect="1); $finish; if (1"), "not allowed"),
     (_prop(expect="1) || (1"), "unbalanced"),
+    (_prop(kind="rumor"), "unknown kind of rule"),
     (_prop(expect="ghost == 1"), "could not build"),
     # Fails on the public tests too, so it describes the design wrongly.
     (_prop(when="1", expect="!lock"), "misreads the spec"),
@@ -114,7 +111,7 @@ def test_result_that_depends_on_power_up_values_is_rejected(clean: Task) -> None
         broken = {seed: "lucky" in sim.run(stimulus, seed).violations for seed in SEEDS}
     assert set(broken.values()) == {True, False}
     pack = examples.quarantine(clean)
-    pack["claims"][0].update(property=lucky.to_json(), cycle=1, stimulus=stimulus)
+    pack["claims"][0].update(rule=lucky.to_json(), cycle=1, stimulus=stimulus)
     assert "the stimulus does not break the property" in reasons(clean, pack)
 
 

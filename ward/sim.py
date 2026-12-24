@@ -27,8 +27,13 @@ class Trace:
 class Simulator:
     """A compiled design. Building is slow and running is fast, so build once."""
 
-    def __init__(self, task: Task, design: Design, props: list[Property] | None = None) -> None:
+    def __init__(self, task: Task, design: Design, props: list[Property] | None = None,
+                 watch: str | None = None, show: tuple[str, ...] | None = None) -> None:
+        """`watch` is an extra expression to print; `show` limits which outputs are printed."""
         self.task, self.design = task, design
+        self._printed = {n: f"o_{n}" for n in (design.outputs if show is None else show)}
+        if watch:
+            self._printed["ward_probe"] = watch
         self.inputs = [n for n in design.inputs if n != task.clock]
         self._dir = Path(tempfile.mkdtemp(prefix="ward-sim-")).resolve()
         try:
@@ -70,7 +75,7 @@ class Simulator:
             '      got = $fscanf(fd, "%h", vec[0]); if (got != 1) $fatal(1, "short vectors");',
             f"      {{{', '.join(f'i_{n}' for n in self.inputs)}}} = vec[0];",
             "      #4;",
-            *(f'      $display("WARD_OUT %0d {n} %h", c, o_{n});' for n in outs),
+            *(f'      $display("WARD_OUT %0d {n} %h", c, {e});' for n, e in self._printed.items()),
             "      #1 clk = 1; #5 clk = 0;",
             "    end",
             '    $display("WARD_DONE %0d", c); $finish;',

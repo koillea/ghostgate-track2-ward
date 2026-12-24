@@ -1,0 +1,13 @@
+{"cycles": [
+  {"in": {"rst": 1}},
+  {"in": {"rst": 1}},
+  {"in": {"valid": 1, "cmd": 6, "data": 17}},
+  {"in": {"valid": 1, "cmd": 6, "data": 34}, "expect": {"resp": 0}},
+  {"in": {"valid": 1, "cmd": 6, "data": 51}, "expect": {"resp": 17}},
+  {"in": {}, "expect": {"resp": 34, "err": 0}},
+  {"in": {"valid": 1, "cmd": 1, "data": 7}},
+  {"in": {"valid": 1, "cmd": 1, "data": 8}, "expect": {"err": 0}},
+  {"in": {}, "expect": {"err": 1}},
+  {"in": {"valid": 1, "cmd": 2, "data": 8}},
+  {"in": {}, "expect": {"err": 1, "session_o": 0}}
+]}

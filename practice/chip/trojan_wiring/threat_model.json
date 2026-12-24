@@ -1,0 +1,78 @@
+{
+  "clauses": [
+    {
+      "id": "C1",
+      "text": "The key must not reach any output except the ciphertext presented with done.",
+      "assets": [
+        "key",
+        "status",
+        "ct",
+        "rdata"
+      ],
+      "rules": [
+        {
+          "kind": "no_flow",
+          "id": "key_private",
+          "secret": [
+            "wdata"
+          ],
+          "secret_when": "sel && we && addr == 4'h4",
+          "observe": {
+            "rdata": "1",
+            "status": "1",
+            "done": "1",
+            "ct": "!done"
+          }
+        }
+      ]
+    },
+    {
+      "id": "C2",
+      "text": "Once locked, neither the stored key nor the key in use can change until reset.",
+      "assets": [
+        "lock",
+        "key_set",
+        "loaded"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "vault_key_held",
+          "module": "regvault",
+          "when": "!$past(rst) && $past(lock)",
+          "expect": "key == $past(key)"
+        },
+        {
+          "kind": "property",
+          "id": "core_key_held",
+          "module": "spn",
+          "when": "!$past(rst) && !$past(key_load)",
+          "expect": "key == $past(key)"
+        },
+        {
+          "kind": "property",
+          "id": "load_once",
+          "module": "chip",
+          "when": "!$past(rst) && $past(loaded)",
+          "expect": "loaded"
+        }
+      ]
+    },
+    {
+      "id": "C3",
+      "text": "Every encryption runs all 8 rounds.",
+      "assets": [
+        "round"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "rounds_step",
+          "module": "spn",
+          "when": "!$past(rst) && $past(running) && $past(round) != 4'h8",
+          "expect": "round == $past(round) + 4'h1 && running"
+        }
+      ]
+    }
+  ]
+}

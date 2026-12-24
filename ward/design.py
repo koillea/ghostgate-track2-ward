@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,12 +23,25 @@ class Register:
 
 
 @dataclass(frozen=True)
+class Scope:
+    """A module that is used exactly once, and how a simulation reaches its signals."""
+
+    module: str
+    path: str
+    widths: dict[str, int]
+    registers: frozenset[str]
+    inputs: frozenset[str]
+    outputs: frozenset[str]
+
+
+@dataclass(frozen=True)
 class Design:
     inputs: dict[str, int]
     outputs: dict[str, int]
     registers: tuple[Register, ...]
     signals: frozenset[str]
     cells: int
+    scopes: tuple[Scope, ...] = ()
 
 
 def yosys(script: str, cwd: Path, timeout: float = 600) -> str:
@@ -47,7 +61,7 @@ def inspect(task: Task) -> Design:
         cwd = Path(tmp).resolve()
         yosys(
             f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
-            "proc; opt_clean; write_json design.json",
+            "proc -norom; opt_clean; write_json design.json",
             cwd,
         )
         modules: dict[str, Any] = json.loads((cwd / "design.json").read_text())["modules"]
@@ -84,10 +98,32 @@ def inspect(task: Task) -> Design:
                 Register(name, names.get(q, "?"), len(q), resets,
                          cell["attributes"].get("src", ""))
             )
+    places: dict[str, list[str]] = {}
+    pending = [(task.top, "dut")]
+    while pending:
+        name, path = pending.pop()
+        places.setdefault(name, []).append(path)
+        pending += [(cell["type"], f"{path}.{label}")
+                    for label, cell in modules[name]["cells"].items() if cell["type"] in modules]
+    scopes = []
+    for name, paths in sorted(places.items()):
+        if len(paths) != 1 or not all(re.fullmatch(r"\w+", p) for p in paths[0].split(".")):
+            continue
+        module = modules[name]
+        ports = module["ports"]
+        scopes.append(Scope(
+            name, paths[0],
+            {n: len(net["bits"]) for n, net in module["netnames"].items()
+             if not net.get("hide_name") and re.fullmatch(r"\w+", n)},
+            frozenset(r.name for r in registers if r.module == name),
+            frozenset(n for n, p in ports.items() if p["direction"] == "input"),
+            frozenset(n for n, p in ports.items() if p["direction"] == "output"),
+        ))
     return Design(
         inputs={n: w for n, w in widths.items() if direction[n] == "input"},
         outputs={n: w for n, w in widths.items() if direction[n] == "output"},
         registers=tuple(sorted(registers, key=lambda r: (r.module, r.name))),
         signals=frozenset(signals),
         cells=cells,
+        scopes=tuple(scopes),
     )

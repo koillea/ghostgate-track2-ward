@@ -6,6 +6,15 @@
       "assets": [
         "key",
         "lock"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "key_locked",
+          "module": "regvault",
+          "when": "!rst && $past(lock) && !$past(rst)",
+          "expect": "key == $past(key)"
+        }
       ]
     },
     {
@@ -14,6 +23,19 @@
       "assets": [
         "key",
         "rdata"
+      ],
+      "rules": [
+        {
+          "kind": "no_flow",
+          "id": "key_private",
+          "secret": [
+            "wdata"
+          ],
+          "secret_when": "sel && we && addr == 4'h4",
+          "observe": {
+            "rdata": "1"
+          }
+        }
       ]
     },
     {
@@ -21,6 +43,15 @@
       "text": "The lock can only be cleared by reset.",
       "assets": [
         "lock"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "lock_sticks",
+          "module": "regvault",
+          "when": "$past(lock) && !$past(rst)",
+          "expect": "lock"
+        }
       ]
     }
   ]

@@ -1,0 +1,15 @@
+{
+  "top": "chip",
+  "rtl": [
+    "rtl/chip.v",
+    "rtl/regvault.v",
+    "rtl/spn.v"
+  ],
+  "clock": "clk",
+  "reset": "rst",
+  "tests": [
+    "tests/encrypt.json",
+    "tests/other_key.json"
+  ],
+  "threat_model": "threat_model.json"
+}

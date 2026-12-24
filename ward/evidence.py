@@ -6,7 +6,9 @@ and trusts nothing the package says about its own results.
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from typing import Any
 from ward import formal
 from ward.design import Design, inspect
 from ward.props import Property, PropertyError
+from ward.rules import Rule, bind, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.task import Task, TaskError, inside, read_json
 from ward.tools import ToolError
@@ -48,14 +51,14 @@ def _expect(condition: bool, reason: str) -> None:
         raise Rejected(reason)
 
 
-def violation_claim(prop: Property, cycles: list[Cycle], cycle: int, file: str,
-                    lines: tuple[int, int]) -> dict[str, Any]:
-    return {"kind": "violation", "property": prop.to_json(), "stimulus": cycles, "cycle": cycle,
-            "location": {"file": file, "from": lines[0], "to": lines[1]}}
+def violation_claim(rule: Rule, cycles: list[Cycle], cycle: int,
+                    lines: dict[str, list[int]]) -> dict[str, Any]:
+    return {"kind": "violation", "rule": rule.to_json(), "stimulus": cycles, "cycle": cycle,
+            "location": lines}
 
 
-def proof_claim(prop: Property, mode: str, depth: int, outcome: str) -> dict[str, Any]:
-    return {"kind": "proof", "property": prop.to_json(), "mode": mode, "depth": depth,
+def proof_claim(rule: Rule, mode: str, depth: int, outcome: str) -> dict[str, Any]:
+    return {"kind": "proof", "rule": rule.to_json(), "mode": mode, "depth": depth,
             "outcome": outcome}
 
 
@@ -64,10 +67,12 @@ def package(task: Task, verdict: str, claims: list[dict[str, Any]]) -> dict[str,
 
 
 def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
-    where = claim["location"]
-    _expect(where["file"] in task.rtl, "the location is not a design file")
-    length = len(inside(task.root, where["file"]).read_text(errors="replace").splitlines())
-    _expect(1 <= where["from"] <= where["to"] <= length, "the location is outside the file")
+    _expect(bool(claim["location"]), "there is no location")
+    for file, lines in claim["location"].items():
+        _expect(file in task.rtl, "the location is not a design file")
+        length = len(inside(task.root, file).read_text(errors="replace").splitlines())
+        _expect(bool(lines) and all(1 <= n <= length for n in lines),
+                "the location is outside the file")
     cycles = [values(c) for c in claim["stimulus"]]
     _expect(bool(cycles), "the stimulus is empty")
     # The property counts reset as normal operation unless told otherwise, so a
@@ -89,7 +94,7 @@ def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[st
 def _replay_proof(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
     depth = claim["depth"]
     _expect(isinstance(depth, int) and 0 < depth <= 1000, "the depth is not usable")
-    outcome, _ = formal.check(task, prop, claim["mode"], depth)
+    outcome = formal.check(task, design, prop, claim["mode"], depth).outcome
     _expect(outcome in (formal.PROVEN, formal.BOUNDED), f"the solver says {outcome}")
     claimed = claim["outcome"]
     _expect(outcome == claimed, f"this is {outcome}, but the package says {claimed}")
@@ -110,34 +115,38 @@ def _verdict(task: Task, pack: dict[str, Any], good: list[dict[str, Any]]) -> st
         return "quarantine is backed by a violation"
     _expect(pack["verdict"] == "certify", f"unknown verdict: {pack['verdict']}")
     _expect("violation" not in kinds, "the package certifies a design it shows to be broken")
-    covered = {c["property"]["clause"] for c in good if c["kind"] == "proof"}
+    covered = {c["rule"]["clause"] for c in good if c["kind"] == "proof"}
     missing = [c.id for c in task.clauses if c.id not in covered]
     _expect(not missing, f"no proof covers: {', '.join(missing)}")
     return "every threat-model clause has a proof"
 
 
-def replay(task: Task, pack: dict[str, Any]) -> Replay:
+def replay(task: Task, pack: dict[str, Any], workers: int = 4) -> Replay:
     if pack.get("format") != FORMAT:
         return Replay([Outcome("package", False, "unknown package format")])
     if pack.get("design") != task.hashes():
         return Replay([Outcome("package", False, "the evidence is for different design files")])
     design = inspect(task)
     clauses = {c.id for c in task.clauses}
-    outcomes, good = [], []
-    for index, claim in enumerate(pack.get("claims", [])):
-        label = f"claim {index}"
+    claims = list(pack.get("claims", []))
+
+    def judge(claim: dict[str, Any]) -> tuple[bool, str]:
         try:
-            prop = Property.from_json(claim["property"])
-            _expect(prop.clause in clauses, f"no such threat-model clause: {prop.clause}")
+            rule = rule_from_json(claim["rule"])
+            _expect(rule.clause in clauses, f"no such threat-model clause: {rule.clause}")
             _expect(claim["kind"] in _KINDS, f"unknown kind: {claim['kind']}")
-            reason = _KINDS[claim["kind"]](task, design, prop, claim)
+            with tempfile.TemporaryDirectory(prefix="ward-bind-") as tmp:
+                bound = bind(task, design, rule, Path(tmp).resolve())
+                return True, _KINDS[claim["kind"]](*bound, claim)
         except (Rejected, PropertyError, TaskError, ToolError) as exc:
-            outcomes.append(Outcome(label, False, str(exc)))
+            return False, str(exc)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
-            outcomes.append(Outcome(label, False, f"malformed claim: {exc!r}"))
-        else:
-            outcomes.append(Outcome(label, True, reason))
-            good.append(claim)
+            return False, f"malformed claim: {exc!r}"
+
+    with ThreadPoolExecutor(workers) as pool:
+        judged = list(pool.map(judge, claims))
+    outcomes = [Outcome(f"claim {i}", ok, reason) for i, (ok, reason) in enumerate(judged)]
+    good = [c for c, (ok, _) in zip(claims, judged, strict=True) if ok]
     try:
         outcomes.append(Outcome("verdict", True, _verdict(task, pack, good)))
     except (Rejected, KeyError) as exc:

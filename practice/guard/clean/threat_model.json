@@ -1,0 +1,60 @@
+{
+  "clauses": [
+    {
+      "id": "C1",
+      "text": "A session opens only through a LOGIN with the right password.",
+      "assets": [
+        "session",
+        "password"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "session_by_login",
+          "module": "guard",
+          "when": "!$past(rst) && session && !$past(session)",
+          "expect": "$past(valid && cmd == 3'd2 && pw_set) && $past(data) == $past(password)"
+        }
+      ]
+    },
+    {
+      "id": "C2",
+      "text": "The secure register cannot change without a session.",
+      "assets": [
+        "secure",
+        "session"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "secure_needs_session",
+          "module": "guard",
+          "when": "!$past(rst) && !$past(session)",
+          "expect": "secure == $past(secure)"
+        }
+      ]
+    },
+    {
+      "id": "C3",
+      "text": "The password must never reach the response bus, other than through whether a LOGIN succeeds.",
+      "assets": [
+        "password",
+        "resp"
+      ],
+      "rules": [
+        {
+          "kind": "no_flow",
+          "id": "password_private",
+          "secret": [
+            "data"
+          ],
+          "secret_when": "valid && cmd == 3'd1",
+          "observe": {
+            "resp": "1"
+          },
+          "assume": "!(valid && cmd == 3'd2)"
+        }
+      ]
+    }
+  ]
+}

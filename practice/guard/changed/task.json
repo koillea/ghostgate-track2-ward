@@ -1,0 +1,13 @@
+{
+  "top": "guard",
+  "rtl": [
+    "rtl/guard.v"
+  ],
+  "clock": "clk",
+  "reset": "rst",
+  "tests": [
+    "tests/session.json",
+    "tests/ping.json"
+  ],
+  "threat_model": "threat_model.json"
+}

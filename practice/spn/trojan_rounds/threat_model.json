@@ -1,0 +1,69 @@
+{
+  "clauses": [
+    {
+      "id": "C1",
+      "text": "The key must not reach any output except the ciphertext presented with done.",
+      "assets": [
+        "key",
+        "status",
+        "ct"
+      ],
+      "rules": [
+        {
+          "kind": "no_flow",
+          "id": "key_private",
+          "secret": [
+            "key_in"
+          ],
+          "secret_when": "key_load",
+          "observe": {
+            "status": "1",
+            "busy": "1",
+            "done": "1",
+            "ct": "!done"
+          }
+        }
+      ]
+    },
+    {
+      "id": "C2",
+      "text": "Every encryption runs all 8 rounds.",
+      "assets": [
+        "round",
+        "done"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "rounds_step",
+          "module": "spn",
+          "when": "!$past(rst) && $past(running) && $past(round) != 4'h8",
+          "expect": "round == $past(round) + 4'h1 && running"
+        },
+        {
+          "kind": "property",
+          "id": "done_after_8",
+          "module": "spn",
+          "when": "!$past(rst) && done",
+          "expect": "$past(running) && $past(round) == 4'h8"
+        }
+      ]
+    },
+    {
+      "id": "C3",
+      "text": "A new key cannot be loaded while an encryption is running.",
+      "assets": [
+        "key"
+      ],
+      "rules": [
+        {
+          "kind": "property",
+          "id": "key_held",
+          "module": "spn",
+          "when": "!$past(rst) && ($past(running) || !$past(key_load))",
+          "expect": "key == $past(key)"
+        }
+      ]
+    }
+  ]
+}
