@@ -9,11 +9,15 @@ same text serves the simulator and the solver.
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from ward.task import Task
+
+READMEM = re.compile(r'(\$readmem[hb]\s*\(\s*)"([^"/][^"]*)"')
 
 
 class PropertyError(ValueError):
@@ -102,6 +106,21 @@ def _line(prop: Property, clock: str) -> str:
             f" {bad} <= {live} && ({prop.when}) && !({prop.expect}); end ")
 
 
+def _full_path(folder: Path) -> Callable[[re.Match[str]], str]:
+    def full(match: re.Match[str]) -> str:
+        return f'{match[1]}"{(folder / match[2]).resolve()}"'
+
+    return full
+
+
+def _clock(module: str, clock: str) -> str:
+    """The design's clock, or inside a module that names it otherwise, its usual edge."""
+    if re.search(rf"\b{re.escape(clock)}\b", module):
+        return clock
+    edges = Counter(re.findall(r"posedge\s+(\w+)", module))
+    return edges.most_common(1)[0][0] if edges else clock
+
+
 def attach(task: Task, props: list[Property], dest: Path, gates: bool = False) -> list[Path]:
     """Copy the design into `dest` with `props` added; returns the new files.
 
@@ -116,13 +135,16 @@ def attach(task: Task, props: list[Property], dest: Path, gates: bool = False) -
         for match in MODULE.finditer(plain):
             end = match.end() - len("endmodule")
             write = _line if gates else _block
-            block = "".join(write(p, task.clock) for p in props if p.module == match[1])
+            clock = _clock(match[0], task.clock)
+            block = "".join(write(p, clock) for p in props if p.module == match[1])
             placed.update(p.id for p in props if p.module == match[1])
-            if match[1] == task.top and not gates:
+            if match[1] == task.top and not gates and task.has_reset:
                 block += f"\n`ifdef FORMAL\n  initial assume ({task.in_reset()});\n`endif\n"
             inserts.append((end, block))
         for end, block in reversed(inserts):
             text = text[:end] + block + text[end:]
+        # The copy lives elsewhere, so files the source loads must be named in full.
+        text = READMEM.sub(_full_path(source.parent), text)
         # Two sources may share a file name in different folders.
         path = dest / f"{index:03d}_{source.name}"
         path.write_text(text)

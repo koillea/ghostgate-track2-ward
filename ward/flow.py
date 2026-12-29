@@ -25,6 +25,8 @@ from ward.rules import NoFlow, Rule
 from ward.sim import Cycle
 from ward.task import Task
 
+NO_SIGNAL = "1'b0"
+
 TOP = "ward_one"
 GROUP = 16  # questions asked together
 CONFLICTS = 20000  # effort per question before a register is treated as able to differ
@@ -47,7 +49,8 @@ def compile_rules(task: Task, design: Design, rules: list[Rule], work: Path,
     body += [
         "  reg ward_first = 1'b1;",
         f"  always @(posedge {task.clock}) ward_first <= 1'b0;",
-        f"  wire ward_reset = ward_first ? 1'b{task.reset_active} : {task.reset};",
+        f"  wire ward_reset = ward_first ? 1'b{task.reset_active} : "
+        f"{task.reset if task.has_reset else NO_SIGNAL};",
     ]
     joined = [f".{n}({'ward_reset' if n == task.reset else n})"
               for n in (*design.inputs, *design.outputs)]

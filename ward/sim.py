@@ -11,7 +11,7 @@ from types import TracebackType
 
 from ward.design import Design
 from ward.props import Property, attach
-from ward.task import Task
+from ward.task import NO_RESET, Task
 from ward.tools import ToolError, run
 
 Cycle = dict[str, int]
@@ -103,7 +103,7 @@ class Simulator:
         fill = (seed + 1) % 2 if self.twins else 2
         rows = []
         for index, cycle in enumerate(cycles):
-            unknown = set(cycle) - set(self.inputs)
+            unknown = set(cycle) - set(self.inputs) - {NO_RESET}
             if unknown:
                 raise ToolError(f"cycle {index} drives unknown inputs: {sorted(unknown)}")
             word = 0

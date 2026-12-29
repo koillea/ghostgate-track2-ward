@@ -17,6 +17,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+NO_RESET = "ward_no_reset"  # stands in for the reset of a design that has none
+
 
 class TaskError(ValueError):
     """The task folder is malformed."""
@@ -45,8 +47,14 @@ class Task:
     def rtl_paths(self) -> list[Path]:
         return list(self.generated) or [inside(self.root, name) for name in self.rtl]
 
+    @property
+    def has_reset(self) -> bool:
+        return self.reset != NO_RESET
+
     def in_reset(self) -> str:
         """The condition "reset is active", in Verilog."""
+        if not self.has_reset:
+            return "1'b0"
         return self.reset if self.reset_active else f"!{self.reset}"
 
     def hashes(self) -> dict[str, str]:
@@ -88,8 +96,9 @@ def load(folder: Path) -> Task:
             top=raw["top"],
             rtl=tuple(raw["rtl"]),
             clock=raw["clock"],
-            reset=raw["reset"],
-            reset_active=int(raw.get("reset_active", 1)),
+            # A design without a reset port starts from its power-up values.
+            reset=raw["reset"] or NO_RESET,
+            reset_active=int(raw.get("reset_active", 1) if raw["reset"] else 1),
             tests=tuple(raw["tests"]),
             clauses=tuple(
                 Clause(c["id"], c["text"], tuple(c["assets"]), tuple(c.get("rules", ())))

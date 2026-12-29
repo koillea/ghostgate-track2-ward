@@ -46,7 +46,8 @@ def make_mutants(task: Task, count: int, dest: Path, seed: int = 1,
         try:
             yosys(
                 f"{read_command(task.rtl_paths())}; hierarchy -check -top {task.top}; "
-                "proc -norom; opt_clean; "
+                # Collected memories keep their contents as a parameter, out of reach.
+                "proc -norom; opt_clean; memory_collect; "
                 f"mutate -list {count} -seed {seed + attempt} -ctrl {SELECT} {width} 1 "
                 f"-o list.txt {where}; script list.txt; "
                 "write_verilog -noattr -noparallelcase mutants.v",
@@ -116,7 +117,7 @@ def _caught(task: Task, cases: list[TestCase], count: int, dest: Path) -> tuple[
 def intake(task: Task, mutants: int = 50) -> Intake:
     design = inspect(task)
     problems = []
-    for name in (task.clock, task.reset):
+    for name in (task.clock, *([task.reset] if task.has_reset else [])):
         if name not in design.inputs:
             problems.append(f"{name} is not an input of {task.top}")
     for clause in task.clauses:
