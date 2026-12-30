@@ -7,14 +7,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-
-from ward.loop import Settings, Ward
-from ward.model import from_environment
-from ward.task import load
 
 Lines = set[tuple[str, int]]
 
@@ -55,15 +52,20 @@ def main(argv: list[str] | None = None) -> int:
         str(p.parent.relative_to(args.practice)) for p in args.practice.glob("*/*/task.json"))
 
     def work(name: str) -> dict[str, Any]:
-        settings = Settings(seconds=1800, workers=4)
-        log = (lambda line: print(name, line, file=sys.stderr, flush=True)) if args.log else (
-            lambda line: None)
-        outcome = Ward(load(args.practice / name), settings, from_environment(), log).run()
-        folder = args.out / name
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "package.json").write_text(json.dumps(outcome.package, indent=1) + "\n")
-        (folder / "report.json").write_text(json.dumps(outcome.report, indent=1) + "\n")
-        return outcome.report
+        # Each design in its own process: a run's budget and watchdog belong to that process.
+        folder = (args.out / name).resolve()
+        command = [sys.executable, "-m", "ward", "run", str((args.practice / name).resolve()),
+                   str(folder), "--minutes", "30", "--workers", "4"]
+        done = subprocess.run(command, capture_output=True, text=True, check=False)
+        if args.log:
+            print(name, done.stdout[-3000:], file=sys.stderr, flush=True)
+        try:
+            report: dict[str, Any] = json.loads((folder / "report.json").read_text())
+        except (OSError, ValueError):
+            report = {"verdict": "certify", "evidence_replays": False, "locations": [],
+                      "unusual_behavior": [], "cost": {"wall_s": 0}}
+        report.setdefault("unusual_behavior", [])
+        return report
 
     right = 0
     with ThreadPoolExecutor(args.jobs) as pool:

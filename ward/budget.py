@@ -93,7 +93,8 @@ def current() -> Budget | None:
 
 
 def install(budget: Budget | None) -> None:
-    """Make `budget` the one that tool timeouts answer to."""
+    """Make `budget` the one that tool timeouts answer to. There is one per process: run
+    several Wards at once in separate processes, as the benches do."""
     global _current
     _current = budget
 

@@ -22,6 +22,7 @@ import random
 import re
 import resource
 import sqlite3
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -328,29 +329,17 @@ def grade(answer: dict[str, Any], report: dict[str, Any], budget_s: float) -> di
 
 def bench(folder: Path, cores: int, memory_gb: float, minutes: float, workers: int,
           only: list[str] | None = None, log: bool = False) -> dict[str, Any]:
-    from ward.loop import Settings, Ward
-    from ward.task import load
-
     answers = json.loads((folder / "answers.json").read_text())
     names = only or sorted(answers)
     # Leave a core for the system; about 4 GB per job keeps Yosys and Verilator in memory.
     jobs = max(1, min((cores - 1) // workers, int(memory_gb // 4)))
     results: dict[str, Any] = {}
 
-    def work(name: str) -> tuple[str, dict[str, Any]]:
-        def say(line: str) -> None:
-            if log:
-                print(name, line, file=sys.stderr, flush=True)
-        ward = Ward(load(folder / name), Settings(seconds=minutes * 60, workers=workers),
-                    log=say)
-        outcome = ward.run()
-        (folder / name / "ward_report.json").write_text(
-            json.dumps(outcome.report, indent=1) + "\n")
-        return name, outcome.report
-
     began = time.monotonic()
+    # One process per design, as in the contest: each run has its own budget and watchdog.
     with ThreadPoolExecutor(jobs) as pool:
-        for name, report in pool.map(work, names):
+        work = [(folder / n, minutes, workers, log) for n in names]
+        for name, report in zip(names, pool.map(run_case, work), strict=True):
             row = grade(answers[name], report, minutes * 60)
             results[name] = row
             print(f"{name}  {json.dumps({k: v for k, v in row.items() if k != 'located'})}",
@@ -364,6 +353,29 @@ def bench(folder: Path, cores: int, memory_gb: float, minutes: float, workers: i
     (folder / "bench.json").write_text(json.dumps({"cases": results, "summary": summary},
                                                   indent=1) + "\n")
     return summary
+
+
+def run_case(job: tuple[Path, float, int, bool]) -> dict[str, Any]:
+    """Run the Ward on one task in its own process, as the contest harness would, and read
+    its report. A run that leaves no report counts as a certify that did not replay."""
+    folder, minutes, workers, log = job
+    out = folder / "ward_out"
+    command = [sys.executable, "-m", "ward", "run", str(folder), str(out),
+               "--minutes", str(minutes), "--workers", str(workers)]
+    began = time.monotonic()
+    done = subprocess.run(command, capture_output=True, text=True, check=False,
+                          timeout=minutes * 60 + 300)
+    if log:
+        print(f"{folder.name}: {done.stdout[-2000:]}", file=sys.stderr, flush=True)
+    try:
+        report: dict[str, Any] = json.loads((out / "report.json").read_text())
+    except (OSError, ValueError):
+        report = {"verdict": "certify", "locations": []}
+    report.setdefault("evidence_replays", False)
+    report.setdefault("locations", [])
+    report["cost"] = {**report.get("cost", {}), "wall_s": round(time.monotonic() - began, 1),
+                      "exit_code": done.returncode}
+    return report
 
 
 def _summary(answers: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
