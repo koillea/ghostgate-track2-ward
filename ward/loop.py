@@ -564,7 +564,7 @@ class Ward:
             file, _, where = register.source.split("|")[0].rpartition(":")
             if register.name in assets and file in names:
                 lines.setdefault(names[file], []).append(int(where.split(".")[0]))
-        return lines
+        return {file: sorted(set(numbers)) for file, numbers in lines.items()}
 
     def _provisional(self, findings: list[Finding], stage: str) -> None:
         """Leave the answer so far on disk, in case the run is stopped from outside."""
