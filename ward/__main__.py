@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from ward.evidence import replay_file
+from ward.golden import with_golden
 from ward.intake import intake
 from ward.loop import Settings, Ward
 from ward.model import from_environment
@@ -55,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"PROBLEM: {problem}")
             ok = found.usable
         else:
-            result = replay_file(task, args.package)
+            result = replay_file(with_golden(task), args.package)
             for item in result.outcomes:
                 print(f"{'ok  ' if item.ok else 'FAIL'} {item.claim}: {item.reason}")
             ok = result.ok

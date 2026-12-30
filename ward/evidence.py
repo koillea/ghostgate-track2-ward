@@ -102,8 +102,10 @@ def _replay_flow(task: Task, design: Design, rule: NoFlow, claim: dict[str, Any]
     if claim["outcome"] == formal.PROVEN:
         _expect(model.bad == 0 or prove(model, 300)[0], "the solver finds no proof")
     else:
-        _expect(claim["outcome"] == formal.BOUNDED and claim["depth"] == DEPTH
-                and model.bounded(DEPTH, 300), "the solver cannot confirm the bound")
+        depth = claim["depth"]
+        _expect(claim["outcome"] == formal.BOUNDED and isinstance(depth, int)
+                and DEPTH <= depth <= 1000 and model.bounded(depth, 300),
+                "the solver cannot confirm the bound")
     present = secret_model(net, rule)
     _expect(present.ask(f"bmc3 -F {DEPTH} -T 60", 60)[1] is not None,
             "the secret is never present, so this proves nothing")

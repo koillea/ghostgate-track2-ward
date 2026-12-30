@@ -25,7 +25,7 @@ from ward.design import read_command, yosys
 from ward.sim import Cycle
 from ward.tools import ToolError, run
 
-COMPARE = ("$eq", "$ne", "$eqx", "$nex", "$lt", "$le", "$gt", "$ge")
+COMPARE = ("$eq", "$ne", "$eqx", "$nex")  # a magic value is matched, not bounded
 BIG_MEMORY = 2048  # bits; a larger memory is cut out, and what it returns is left open
 SPREAD = 64  # extra moments from which to search
 Words = np.ndarray[Any, np.dtype[np.uint64]]
@@ -157,7 +157,7 @@ class Cell:
     inputs: frozenset[int]  # wires, by Yosys's numbers
     outputs: frozenset[int]
     places: tuple[str, ...] = ()  # instances, such as "dut.sha256_inst.core"
-    constant: int = 0  # bits of a constant this cell compares a signal with
+    constant: int = 0  # bits of a constant this cell checks a signal for equality with
 
 
 @dataclass

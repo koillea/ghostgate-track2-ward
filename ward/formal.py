@@ -23,6 +23,7 @@ class Answer:
     outcome: str
     log: str
     cycles: list[Cycle] | None = None  # inputs that break the property, when it failed
+    depth: int = 0  # cycles from reset that a bounded answer covers
 
 
 def read_witness(path: Path, inputs: set[str]) -> list[Cycle]:

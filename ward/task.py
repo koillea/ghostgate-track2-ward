@@ -43,6 +43,8 @@ class Task:
     tests: tuple[str, ...]
     clauses: tuple[Clause, ...]
     generated: tuple[Path, ...] = ()  # sources we made, used in place of `rtl`
+    golden: tuple[str, ...] = ()  # sources of a reference model, if the task has one
+    golden_top: str = ""
 
     def rtl_paths(self) -> list[Path]:
         return list(self.generated) or [inside(self.root, name) for name in self.rtl]
@@ -100,6 +102,8 @@ def load(folder: Path) -> Task:
             reset=raw["reset"] or NO_RESET,
             reset_active=int(raw.get("reset_active", 1) if raw["reset"] else 1),
             tests=tuple(raw["tests"]),
+            golden=tuple(raw.get("golden", {}).get("rtl", ())),
+            golden_top=str(raw.get("golden", {}).get("top", "")),
             clauses=tuple(
                 Clause(c["id"], c["text"], tuple(c["assets"]), tuple(c.get("rules", ())))
                 for c in model["clauses"]
@@ -108,6 +112,8 @@ def load(folder: Path) -> Task:
     except (KeyError, TypeError) as exc:
         raise TaskError(f"task is missing a field: {exc}") from exc
     task.rtl_paths()
+    for name in task.golden:
+        inside(root, name)
     for test in task.tests:
         inside(root, test)
     return task

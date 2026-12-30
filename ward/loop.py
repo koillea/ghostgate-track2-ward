@@ -19,6 +19,7 @@ from ward.evidence import Replay, package, proof_claim, replay, violation_claim
 from ward.explore import explore
 from ward.flow import compile_rules, flow_model, property_model, secret_model
 from ward.gates import Netlist
+from ward.golden import with_golden
 from ward.intake import intake
 from ward.localize import causes, locate, sleeping
 from ward.mine import mine
@@ -36,6 +37,7 @@ T = TypeVar("T")
 MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
 EXPLORE = 0.12  # share of the time for waking suspect logic
+LANES = 64  # runs the gate simulator plays at once
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -86,6 +88,7 @@ class Ward:
         self.started = time.monotonic()
         self.surprises: list[Finding] = []
         self.suspects: list[dict[str, Any]] = []
+        self.checked: dict[str, str] = {}  # stated rule: how far it was checked
 
     def left(self) -> float:
         return self.settings.seconds - (time.monotonic() - self.started)
@@ -98,6 +101,7 @@ class Ward:
         self.log(f"[{time.monotonic() - self.started:6.0f}s] {line}")
 
     def run(self) -> Outcome:
+        self.task = with_golden(self.task)
         with tempfile.TemporaryDirectory(prefix="ward-") as tmp:
             return self._run(Path(tmp).resolve())
 
@@ -205,6 +209,7 @@ class Ward:
                 if len(group) > 1:  # find the one that spoils it for the others
                     return [result for rule in group for result in study([rule])]
                 self.note(f"{group[0].id}: unusable ({str(exc)[:200]})")
+                self.checked[group[0].id] = "could not be checked"
                 return []
 
         # Plain properties share one build; every secret needs two copies of the design.
@@ -244,6 +249,7 @@ class Ward:
                 elif runs:
                     index = min(runs, key=lambda i: runs[i])
                     self.say(f"{rule.id}: broken by a random run")
+                    self.checked[rule.id] = "broken"
                     cycles = self._with_secrets(group, design, ordinary)[index]
                     found = Finding(rule, cycles[: runs[index] + 1], runs[index], {})
                     results.append(Study(found, None, set(runs)))
@@ -269,6 +275,10 @@ class Ward:
 
     def _decide(self, net: Netlist, rule: Rule, sim: Simulator,
                 ordinary: list[list[Cycle]]) -> Study:
+        # The gates take 64 runs at a time: the first ones, which hold the public tests,
+        # and the last ones, which reached the deepest states.
+        if len(ordinary) > LANES:
+            ordinary = ordinary[: LANES // 4] + ordinary[-(LANES - LANES // 4):]
         if isinstance(rule, Property):
             model, applies = property_model(net, [rule]), property_model(net, [rule], "on")
         else:
@@ -283,6 +293,9 @@ class Ward:
         limit = max(20.0, min(self.settings.solver_s, self.left() / 8))
         answer = settle(model, ordinary, confirm, limit, self.settings.workers)
         self.say(f"{rule.id}: {answer.outcome}")
+        self.checked[rule.id] = {formal.PROVEN: "proven", formal.FAILED: "broken",
+                                 formal.BOUNDED: f"held for {answer.depth} cycles from reset"}.get(
+            answer.outcome, "undecided")
         if answer.outcome == formal.FAILED and answer.cycles:
             cycles = self._from_reset(answer.cycles)[: first[0] + 1]
             return Study(Finding(rule, cycles, first[0], {}), None, set())
@@ -291,8 +304,10 @@ class Ward:
                 f"bmc3 -F {DEPTH} -T 30", 30)[1]
             if reached:
                 mode = "prove" if answer.outcome == formal.PROVEN else "bmc"
-                return Study(None, proof_claim(rule, mode, DEPTH, answer.outcome), set())
+                return Study(None, proof_claim(rule, mode, answer.depth or DEPTH,
+                                               answer.outcome), set())
             self.note(f"{rule.id}: never applies, so its proof is worthless; dropped")
+            self.checked[rule.id] = "never applies"
         return Study(None, None, set())
 
     def _from_reset(self, cycles: list[Cycle]) -> list[Cycle]:
@@ -368,6 +383,17 @@ class Ward:
                 lines.setdefault(names[file], []).append(int(where.split(".")[0]))
         return lines
 
+    def _strength(self, verdict: str) -> str | None:
+        """How much a certify rests on: every rule proven, or less."""
+        if verdict != "certify":
+            return None
+        states = set(self.checked.values())
+        if not states or states & {"could not be checked", "undecided", "never applies"}:
+            return "weak: some stated rule was not checked"
+        if states <= {"proven"}:
+            return "strong: every stated rule proven"
+        return "bounded: some rules were only checked for a limited number of cycles from reset"
+
     def _judge(self, findings: list[Finding], proofs: list[dict[str, Any]],
                leads: list[dict[str, Any]], strength: dict[str, Any] | None) -> Outcome:
         """Pack the evidence, replay all of it, and keep only what survives."""
@@ -394,6 +420,8 @@ class Ward:
             "proofs": {p["rule"]["id"]: p["outcome"] for p in proofs},
             "rare_logic": leads,
             "suspects": self.suspects,
+            "rules_checked": self.checked,
+            "certify_strength": self._strength(pack["verdict"]),
             "unusual_behavior": [
                 {"broken_guess": f.rule.to_json(), "lines": f.lines, "stimulus": f.cycles}
                 for f in self.surprises],
