@@ -100,6 +100,12 @@ def _behind(net: Netlist, literals: list[int]) -> set[int]:
 
 def causes(net: Netlist, rule: Rule, stimulus: list[Cycle], runs: list[list[Cycle]],
            workers: int = 4) -> list[str]:
+    """Watched cells that the violation needs and ordinary use does not."""
+    return sorted({cell for cell, _ in held_causes(net, rule, stimulus, runs, workers)})
+
+
+def held_causes(net: Netlist, rule: Rule, stimulus: list[Cycle], runs: list[list[Cycle]],
+                workers: int = 4) -> list[Choice]:
     """Watched cells that the violation needs and ordinary use does not.
 
     Holding such a cell at one value makes the violation go away and changes no register
@@ -161,7 +167,7 @@ def causes(net: Netlist, rule: Rule, stimulus: list[Cycle], runs: list[list[Cycl
     # Most of the others already do harm in one run, so few need all of them.
     for count in sorted({1, min(8, len(runs)), len(runs)}):
         hopeful = sift(*harmless(runs[-count:]), hopeful) if hopeful else []
-    return sorted({cell for cell, _ in (*found, *hopeful)})
+    return sorted({*found, *hopeful})
 
 
 def _tight(cell: Cell, files: set[str] | None = None) -> Lines:

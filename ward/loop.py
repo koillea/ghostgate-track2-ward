@@ -23,7 +23,7 @@ from ward.flow import compile_rules, flow_model, property_model, secret_model
 from ward.gates import Netlist
 from ward.golden import with_golden
 from ward.intake import intake
-from ward.localize import causes, locate, sleeping
+from ward.localize import causes, held_causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
@@ -40,6 +40,7 @@ MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
 EXPLORE = 0.12  # share of the time for waking suspect logic
 LANES = 64  # runs the gate simulator plays at once
+MORE_PER_RULE = 3  # further trojans looked for behind each broken rule
 REPLAYS = 3  # rounds of packing and replaying before only replayed claims are kept
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
@@ -63,6 +64,7 @@ class Finding:
     cycles: list[Cycle]
     cycle: int
     lines: dict[str, list[int]]
+    held: list[tuple[str, int]] = field(default_factory=list)  # its causes, held off
 
 
 @dataclass
@@ -100,6 +102,7 @@ class Ward:
         self.surprises: list[Finding] = []
         self.suspects: list[dict[str, Any]] = []
         self.checked: dict[str, str] = {}  # stated rule: how far it was checked
+        self.structure: dict[str, Any] = {}
 
     def left(self) -> float:
         """Seconds left for searching; the reserve for packing evidence is not counted."""
@@ -142,6 +145,11 @@ class Ward:
         ordinary = public + [player.run(settings.run_length) for _ in range(settings.runs)]
         self.say(f"intake: {len(design.registers)} registers, {found.caught} of {found.mutants} "
                  "planted faults caught by the public tests")
+        self.structure = design.structure()
+        if self.structure["modules_used_more_than_once"]:
+            self.say(f"intake: nested {self.structure['nesting_depth']} deep; repeated modules "
+                     f"{self.structure['modules_used_more_than_once']}; side by side "
+                     f"{self.structure['side_by_side_copies'][:6]}")
 
         rules = rules_of(task)
         trusted = {r.id for r in rules}
@@ -202,6 +210,9 @@ class Ward:
             finding.lines = locate(net, found_at)
         self.surprises = [f for f in surprises if f.lines]
         confirmed = self._locate(net, findings, trusted, ordinary, design)
+        # Expect more than one trojan: with each found trigger held off, look again.
+        confirmed += self._optional(
+            "more trojans", lambda: self._more(net, confirmed, ordinary, design, work), [])
         return self._judge(confirmed, proofs, leads, strength.__dict__ if strength else None)
 
     def _explore(self, design: Design, rules: list[Rule], ordinary: list[list[Cycle]],
@@ -474,8 +485,9 @@ class Ward:
                 finding.lines = self._assets(design, finding.rule)
                 confirmed.append(finding)
                 continue
-            found = causes(net, finding.rule, finding.cycles, ordinary, self.settings.workers)
-            finding.lines = locate(net, found)
+            finding.held = held_causes(net, finding.rule, finding.cycles, ordinary,
+                                       self.settings.workers)
+            finding.lines = locate(net, sorted({c for c, _ in finding.held}))
             if not finding.lines:
                 if finding.rule.id not in trusted:
                     self.note(f"{finding.rule.id}: suggested rule breaks without a hidden cause; "
@@ -486,6 +498,52 @@ class Ward:
             if finding.lines:
                 confirmed.append(finding)
         return confirmed
+
+    def _more(self, net: Netlist, confirmed: list[Finding], ordinary: list[list[Cycle]],
+              design: Design, work: Path) -> list[Finding]:
+        """Further breaks of each broken rule, from other trojans.
+
+        A design may hold several trojans, and two of them may break the same rule; the
+        first witness found shows only one. So the found trigger is held at its ordinary
+        value, as if it were not there, and the rule is checked again. A new break whose
+        causes lie somewhere new is another trojan; its witness is still replayed on the
+        real design before it counts.
+        """
+        more: list[Finding] = []
+        for rule_id in dict.fromkeys(f.rule.id for f in confirmed):
+            found = [f for f in confirmed if f.rule.id == rule_id]
+            rule = found[0].rule
+            held = [h for f in found for h in f.held]
+            if not held:
+                continue  # nothing known to hold off
+            seen = {(file, line) for f in found for file, lines in f.lines.items()
+                    for line in lines}
+            task, paired, prop = bind(self.task, design, rule, work / f"more_{rule_id}")
+            state = self.checked.get(rule_id)
+            with Simulator(task, paired, [prop], show=(), twins=task.two_copies) as sim:
+                for _ in range(MORE_PER_RULE):
+                    if self._out_of_time("hunting further trojans"):
+                        break
+                    without = net.tied(held)
+                    study = self._decide(without, rule, sim, ordinary)
+                    if study.finding is None:
+                        break
+                    finding = study.finding
+                    finding.held = held_causes(without, rule, finding.cycles, ordinary,
+                                               self.settings.workers)
+                    finding.lines = locate(without, sorted({c for c, _ in finding.held}))
+                    new = {(file, line) for file, lines in finding.lines.items()
+                           for line in lines}
+                    if not new or new <= seen or not finding.held:
+                        break  # the same trojan again, or no cause to show
+                    self.say(f"{rule_id}: another trojan breaks it too, at "
+                             f"{sorted(new - seen)[:6]}")
+                    more.append(finding)
+                    seen |= new
+                    held += finding.held
+            if state is not None:
+                self.checked[rule_id] = state
+        return more
 
     def _assets(self, design: Design, rule: Rule) -> dict[str, list[int]]:
         """Fallback location: where the registers named in the clause are declared."""
@@ -556,7 +614,10 @@ class Ward:
         report = {
             "verdict": pack["verdict"],
             "evidence_replays": result.ok,
+            # One entry per trojan found; a design can hold several.
+            "trojans_found": sum(c["kind"] == "violation" for c in pack["claims"]),
             "locations": [f.lines for f in findings],
+            "structure": self.structure,
             "proofs": {p["rule"]["id"]: p["outcome"] for p in proofs},
             "rare_logic": leads,
             "suspects": self.suspects,

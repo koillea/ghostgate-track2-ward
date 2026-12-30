@@ -173,12 +173,26 @@ class Netlist:
 
     def fixed(self, name: str, value: int) -> Netlist:
         """The same netlist with one input held at a value."""
+        return self._rebuilt({i.node: value >> i.bit & 1 for i in self.inputs if i.name == name})
+
+    def tied(self, held: list[tuple[str, int]]) -> Netlist:
+        """The same netlist with some one-bit cells held at a value, as if their logic were
+        gone: with one trojan's trigger held off, a search finds the next one."""
+        nodes: dict[int, int] = {}
+        for cell, value in held:
+            for literal in self.watched.get(cell, []):
+                if self.graph.left[literal >> 1] >= 0:  # registers keep their own logic
+                    nodes[literal >> 1] = value ^ (literal & 1)
+        return self._rebuilt(nodes)
+
+    def _rebuilt(self, constant: dict[int, int]) -> Netlist:
+        """A copy in which the given nodes have constant values."""
         graph = Graph()
         code = [0] * len(self.graph.left)
         inputs, latches = [], []
         for i in self.inputs:
-            if i.name == name:
-                code[i.node] = value >> i.bit & 1
+            if i.node in constant:
+                code[i.node] = constant[i.node]
             else:
                 code[i.node] = graph.leaf()
                 inputs.append(Input(code[i.node] >> 1, i.name, i.bit))
@@ -189,7 +203,9 @@ class Netlist:
             return code[literal >> 1] ^ literal & 1
 
         for node in range(1, len(code)):
-            if self.graph.left[node] >= 0:
+            if node in constant:
+                code[node] = constant[node]
+            elif self.graph.left[node] >= 0:
                 code[node] = graph.both(moved(self.graph.left[node]),
                                         moved(self.graph.right[node]))
         latches = [Latch(code[x.node] >> 1, moved(x.next), x.start, x.name)

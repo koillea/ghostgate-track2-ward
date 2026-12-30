@@ -43,6 +43,22 @@ class Design:
     cells: int
     scopes: tuple[Scope, ...] = ()
     instant_reset: bool = False  # some registers reset without waiting for the clock
+    places: tuple[tuple[str, tuple[str, ...]], ...] = ()  # module -> its instance paths
+
+    def structure(self) -> dict[str, Any]:
+        """How the design is built: how deep modules nest, which are used more than once,
+        and pairs of the same module side by side, as duplicated (fault-checked) logic is.
+
+        Repeated and duplicated logic is where a trojan hides in one copy, or where a
+        trojan in the shared module is in every copy at once; neither changes a verdict.
+        """
+        depth = max((p.count(".") for _, paths in self.places for p in paths), default=0)
+        repeated = {m: len(paths) for m, paths in self.places if len(paths) > 1}
+        twins = sorted({(m, p.rpartition(".")[0]) for m, paths in self.places for p in paths
+                        if sum(q.rpartition(".")[0] == p.rpartition(".")[0]
+                               for q in paths) > 1})
+        return {"nesting_depth": depth, "modules_used_more_than_once": repeated,
+                "side_by_side_copies": [f"{m} in {parent}" for m, parent in twins]}
 
 
 def yosys(script: str, cwd: Path, timeout: float = 600) -> str:
@@ -133,4 +149,5 @@ def inspect(task: Task) -> Design:
         scopes=tuple(scopes),
         instant_reset=any(c["type"] in ("$adff", "$adffe", "$aldff", "$aldffe")
                           for m in modules.values() for c in m["cells"].values()),
+        places=tuple((m, tuple(paths)) for m, paths in sorted(places.items())),
     )
