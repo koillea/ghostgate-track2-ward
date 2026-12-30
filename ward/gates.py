@@ -25,6 +25,7 @@ from ward.design import read_command, yosys
 from ward.sim import Cycle
 from ward.tools import ToolError, run
 
+COMPARE = ("$eq", "$ne", "$eqx", "$nex", "$lt", "$le", "$gt", "$ge")
 BIG_MEMORY = 2048  # bits; a larger memory is cut out, and what it returns is left open
 SPREAD = 64  # extra moments from which to search
 Words = np.ndarray[Any, np.dtype[np.uint64]]
@@ -156,6 +157,7 @@ class Cell:
     inputs: frozenset[int]  # wires, by Yosys's numbers
     outputs: frozenset[int]
     places: tuple[str, ...] = ()  # instances, such as "dut.sha256_inst.core"
+    constant: int = 0  # bits of a constant this cell compares a signal with
 
 
 @dataclass
@@ -313,9 +315,15 @@ def _probe(module: dict[str, Any],
         if any((file, first) in added for file, first, _ in spans):
             continue
         old = cells.get(label, Cell((), frozenset(), frozenset()))
+        constant = old.constant
+        if raw["type"] in COMPARE:
+            sides = [raw["connections"].get(port, []) for port in ("A", "B")]
+            fixed = [all(isinstance(b, str) for b in side) for side in sides]
+            if any(fixed) and not all(fixed):
+                constant = max(constant, len(sides[fixed.index(True)]))
         cells[label] = Cell(tuple(dict.fromkeys((*old.spans, *spans))),
                             old.inputs | ins, old.outputs | outs,
-                            tuple(dict.fromkeys((*old.places, place))))
+                            tuple(dict.fromkeys((*old.places, place))), constant)
         if len(outs) == 1 and spans:
             port = f"ward_p{count}"
             count += 1

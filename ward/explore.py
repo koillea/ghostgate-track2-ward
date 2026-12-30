@@ -1,0 +1,151 @@
+"""Stages 2 and 3 of the pipeline: rank suspect logic, then make each suspect fire.
+
+A trojan's trigger is logic that ordinary use never wakes: a compare with a magic
+constant, a register bit that is never set. Proving a rule from reset has to find the
+whole way to such a trigger at once. Here the way is found one step at a time: make the
+most suspect condition true, keep the run that did it, carry on from there with more
+ordinary use, and look for the next one. The runs collected this way become ordinary
+runs for the rule checks, whose searches start from the states these runs reach.
+
+Nothing here is evidence. A suspect only decides where the effort goes.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from ward.gates import Model, Netlist
+from ward.hunt import _vary_one
+from ward.localize import sleeping
+from ward.sim import Cycle
+from ward.task import Task
+
+WIDE = 16  # bits of a constant that make a compare suspect
+TRIES = 6  # runs to build on, per target and choice of free inputs
+EACH = 20.0  # seconds for one target
+MORE = 3  # ordinary continuations of a run that woke something
+
+
+@dataclass
+class Suspect:
+    cell: str
+    score: float
+    why: str
+    lines: tuple[tuple[str, int, int], ...]
+
+
+@dataclass
+class Exploration:
+    runs: list[list[Cycle]] = field(default_factory=list)  # new runs, from reset
+    fired: dict[str, int] = field(default_factory=dict)  # suspect: cycle it first fired
+    suspects: list[Suspect] = field(default_factory=list)
+
+
+def rank(net: Netlist, runs: list[list[Cycle]], modules: set[str]) -> list[Suspect]:
+    """Suspects, most suspect first. `modules` hold the assets of the policies."""
+    asleep = set(sleeping(net, runs))
+    found = []
+    for name in net.watched:
+        cell = net.cells.get(name)
+        if cell is None or not cell.spans:
+            continue
+        score, why = 0.0, []
+        if cell.constant >= WIDE:
+            score += cell.constant / 8
+            why.append(f"compares with a {cell.constant}-bit constant")
+        if name in asleep:
+            score += 1
+            why.append("never changes in ordinary runs")
+        if not score:
+            continue
+        if any(place.rpartition(".")[2] in modules or any(m in place for m in modules)
+               for place in cell.places) or any(m in f for f, _, _ in cell.spans for m in modules):
+            score *= 2
+            why.append("near a protected asset")
+        found.append(Suspect(name, score, "; ".join(why), cell.spans))
+    found.sort(key=lambda s: -s.score)
+    return found
+
+
+def _free_sets(model: Model, task: Task) -> list[set[str]]:
+    """Inputs the solver may choose, tried in this order: the data bus, or for a
+    serial design, each line on its own."""
+    widths: dict[str, int] = {}
+    for i in model.inputs:
+        if i.name and i.name not in (task.clock, task.reset):
+            widths[i.name] = max(widths.get(i.name, 0), i.bit + 1)
+    if not widths:
+        return []
+    widest = max(widths.values())
+    if widest > 1:
+        return [{n for n, w in widths.items() if w == widest}]
+    return [{n} for n in sorted(widths)] + [set(widths)]
+
+
+def bursty(task: Task, inputs: dict[str, int], length: int, rng: random.Random,
+           start: list[Cycle] | None = None) -> list[Cycle]:
+    """Inputs that hold their values for stretches, as protocols do: a select line
+    stays low for a whole word, a start pulse is short."""
+    rows = [dict(r) for r in start] if start else [{task.reset: task.reset_active}]
+    names = [n for n in inputs if n not in (task.clock, task.reset)]
+    now = {n: 0 for n in names}
+    left = {n: 0 for n in names}
+    while len(rows) < length:
+        for n in names:
+            if left[n] <= 0:
+                now[n] = rng.getrandbits(inputs[n])
+                left[n] = 1 + int(rng.expovariate(1 / rng.choice((1, 4, 16, 48))))
+            left[n] -= 1
+        rows.append({**now, task.reset: 1 - task.reset_active})
+    return rows
+
+
+def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[str],
+            seconds: float, seed: int = 1,
+            say: Callable[[str], None] = print) -> Exploration:
+    stop = time.monotonic() + seconds
+    rng = random.Random(seed)
+    inputs = {i.name: 0 for i in net.inputs if i.name}
+    for i in net.inputs:
+        if i.name:
+            inputs[i.name] = max(inputs[i.name], i.bit + 1)
+    long = max((len(r) for r in ordinary), default=200)
+    pool = [bursty(task, inputs, long, rng) for _ in range(16)]
+    result = Exploration(runs=list(pool))
+    result.suspects = rank(net, ordinary + pool, modules)
+    targets = [s for s in result.suspects if s.score >= 2][:40]
+    for suspect in targets:
+        if time.monotonic() > stop:
+            break
+        literal = net.watched[suspect.cell][0]
+        model = Model(net.graph, net.inputs, net.latches, literal).reduced()
+        candidates = (result.runs[-TRIES:] + pool[:TRIES])[: 2 * TRIES]
+        _, seen = model.simulate(candidates[:64])
+        if seen.any():
+            continue  # it already wakes in one of these runs
+        cycles = _fire(model, task, candidates, min(stop, time.monotonic() + EACH))
+        if cycles is None:
+            continue
+        result.fired[suspect.cell] = len(cycles) - 1
+        say(f"explore: woke {suspect.cell.rpartition('/')[2]} ({suspect.why}) "
+            f"at cycle {len(cycles) - 1}")
+        result.runs.append(cycles)
+        result.runs += [bursty(task, inputs, len(cycles) + long, rng, cycles)
+                        for _ in range(MORE)]
+    return result
+
+
+def _fire(model: Model, task: Task, runs: list[list[Cycle]], stop: float) -> list[Cycle] | None:
+    states, _ = model.simulate(runs[:64])
+    for free in _free_sets(model, task):
+        for r, run in enumerate(runs[:64]):
+            if time.monotonic() > stop:
+                return None
+            start = [int(word) >> r & 1 for word in states[0]]
+            found = _vary_one(model, run, start, free, stop)
+            if found:
+                return found
+    return None

@@ -16,6 +16,7 @@ from ward import formal
 from ward.decide import DEPTH, prove, settle
 from ward.design import Design
 from ward.evidence import Replay, package, proof_claim, replay, violation_claim
+from ward.explore import explore
 from ward.flow import compile_rules, flow_model, property_model, secret_model
 from ward.gates import Netlist
 from ward.intake import intake
@@ -34,6 +35,7 @@ from ward.vectors import load_tests
 T = TypeVar("T")
 MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
+EXPLORE = 0.12  # share of the time for waking suspect logic
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -83,6 +85,7 @@ class Ward:
     def __post_init__(self) -> None:
         self.started = time.monotonic()
         self.surprises: list[Finding] = []
+        self.suspects: list[dict[str, Any]] = []
 
     def left(self) -> float:
         return self.settings.seconds - (time.monotonic() - self.started)
@@ -118,7 +121,14 @@ class Ward:
         if self.model:
             rules += self._suggest(design, rules, [])
 
-        findings, proofs, ordinary = self._settle(design, rules, trusted, public, ordinary, work)
+        # Runs that wake suspect logic seed the rule checks. They are not ordinary use,
+        # so they stay out of everything that learns what ordinary use looks like.
+        explored: list[list[Cycle]] = self._optional(
+            "explore", lambda: self._explore(design, rules, ordinary, work), [])
+        findings, proofs, settled = self._settle(
+            design, rules, trusted, public, ordinary + explored, work)
+        usual = {id(r) for r in ordinary}
+        ordinary = [r for r in settled if id(r) in usual]
         # A failure in a step that only adds to the verdict must not cost the verdict.
         nothing: tuple[list[dict[str, Any]], list[Finding]] = ([], [])
         mined, surprises = self._optional(
@@ -149,6 +159,21 @@ class Ward:
         self.surprises = [f for f in surprises if f.lines]
         confirmed = self._locate(net, findings, trusted, ordinary, design)
         return self._judge(confirmed, proofs, leads, strength.__dict__ if strength else None)
+
+    def _explore(self, design: Design, rules: list[Rule], ordinary: list[list[Cycle]],
+                 work: Path) -> list[list[Cycle]]:
+        modules = {r.module for r in rules if isinstance(r, Property)}
+        assets = {a for clause in self.task.clauses for a in clause.assets}
+        modules |= {reg.module for reg in design.registers if reg.name in assets}
+        net = compile_rules(self.task, design, [], work / "explore", probe=True)
+        seconds = min(EXPLORE * self.settings.seconds, self.left() * EXPLORE)
+        found = explore(self.task, net, ordinary, modules, seconds, self.settings.seed, self.say)
+        self.suspects = [{"cell": s.cell.rpartition("/")[2], "why": s.why,
+                          "lines": [list(x) for x in s.lines], "woken": s.cell in found.fired}
+                         for s in found.suspects[:20]]
+        self.say(f"explore: {len(found.suspects)} suspects, woke {len(found.fired)}, "
+                 f"{len(found.runs)} new runs")
+        return found.runs
 
     def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:
         try:
@@ -368,6 +393,7 @@ class Ward:
             "locations": [f.lines for f in findings],
             "proofs": {p["rule"]["id"]: p["outcome"] for p in proofs},
             "rare_logic": leads,
+            "suspects": self.suspects,
             "unusual_behavior": [
                 {"broken_guess": f.rule.to_json(), "lines": f.lines, "stimulus": f.cycles}
                 for f in self.surprises],
