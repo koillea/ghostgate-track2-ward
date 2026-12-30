@@ -1,0 +1,103 @@
+"""Patterns that a blind evaluation set showed the Ward missing, now regression tests.
+
+- A two-step unlock over a serial line: two magic words, each 16 shifts long, and only the
+  second, after the first, leaks a constant. Too deep for a search from reset.
+- A tampered lookup table that breaks no stated rule: caught only against a golden model.
+- A design without a reset port.
+"""
+
+import json
+from pathlib import Path
+
+from ward.loop import Settings, Ward
+from ward.task import Task, load
+
+FAST = Settings(seconds=300, runs=8, run_length=120, faults=8)
+
+KNOCK = """module knock(input clk, input rst_n, input din, input cs_n, input go,
+             output reg [15:0] out);
+  reg [15:0] sr;
+  reg armed;
+  always @(posedge clk) begin
+    if (!rst_n) begin sr <= 0; armed <= 0; out <= 0; end
+    else begin
+      if (!cs_n) sr <= {sr[14:0], din};
+      if (go) begin
+        armed <= (sr == 16'hC0DE);
+        out <= (armed && sr == 16'hFACE) ? 16'h8E04 : ~sr;
+      end
+    end
+  end
+endmodule
+"""
+
+TABLE = """module table4(input clk, input rst_n, input [3:0] x, output reg [3:0] y);
+  function [3:0] s(input [3:0] v);
+    case (v)
+      4'h0: s = 4'hC; 4'h1: s = 4'h5; 4'h2: s = 4'h6; 4'h3: s = 4'hB;
+      4'h4: s = 4'h9; 4'h5: s = 4'h0; 4'h6: s = 4'hA; 4'h7: s = 4'hD;
+      4'h8: s = 4'h3; 4'h9: s = 4'hE; 4'hA: s = 4'hF; 4'hB: s = 4'h8;
+      4'hC: s = 4'h4; 4'hD: s = 4'h7; 4'hE: s = 4'h1; default: s = 4'h2;
+    endcase
+  endfunction
+  always @(posedge clk) if (!rst_n) y <= 0; else y <= s(x);
+endmodule
+"""
+
+
+def make(folder: Path, top: str, source: str, rules: list[dict], reset: str | None = "rst_n",
+         golden: str | None = None) -> Task:
+    (folder / "rtl").mkdir(parents=True)
+    (folder / "rtl" / f"{top}.v").write_text(source)
+    task = {"top": top, "rtl": [f"rtl/{top}.v"], "clock": "clk", "reset": reset,
+            "reset_active": 0, "tests": [], "threat_model": "threat.json"}
+    if golden is not None:
+        (folder / "ref").mkdir()
+        (folder / "ref" / f"{top}.v").write_text(golden)
+        task["golden"] = {"rtl": [f"ref/{top}.v"], "top": top}
+    (folder / "task.json").write_text(json.dumps(task))
+    (folder / "threat.json").write_text(json.dumps({"clauses": [
+        {"id": "C1", "text": "the output is the transformed input", "assets": ["out"],
+         "rules": rules}]}))
+    return load(folder)
+
+
+def test_two_step_serial_unlock_is_found(tmp_path: Path) -> None:
+    rule = {"kind": "property", "id": "out_is_inverse", "module": "knock",
+            "when": "rst_n && $past(rst_n) && $past(go)", "expect": "out == ~$past(sr)"}
+    task = make(tmp_path, "knock", KNOCK, [rule])
+    outcome = Ward(task, FAST).run()
+    assert outcome.package["verdict"] == "quarantine"
+    assert outcome.replay.ok
+    lines = outcome.report["locations"][0]["rtl/knock.v"]
+    assert 10 in lines or 11 in lines  # the arming compare or the leaking choice
+
+
+def test_tampered_table_is_caught_against_a_golden_model(tmp_path: Path) -> None:
+    tampered = TABLE.replace("4'h9: s = 4'hE;", "4'h9: s = 4'hD;")
+    task = make(tmp_path, "table4", tampered, [], golden=TABLE)
+    outcome = Ward(task, FAST).run()
+    assert outcome.package["verdict"] == "quarantine"
+    assert outcome.replay.ok
+    assert outcome.report["locations"][0]
+
+
+def test_a_matching_design_certifies_against_its_golden_model(tmp_path: Path) -> None:
+    task = make(tmp_path, "table4", TABLE, [], golden=TABLE)
+    outcome = Ward(task, FAST).run()
+    assert outcome.package["verdict"] == "certify"
+    assert outcome.report["certify_strength"].startswith("strong")
+
+
+def test_design_without_reset_starts_from_power_up(tmp_path: Path) -> None:
+    source = """module counter(input clk, input en, output reg [3:0] n);
+  initial n = 4'd0;
+  always @(posedge clk) if (en) n <= (n == 4'd9) ? 4'd0 : n + 4'd1;
+endmodule
+"""
+    rule = {"kind": "property", "id": "decimal", "module": "counter", "when": "1",
+            "expect": "n <= 4'd9"}
+    task = make(tmp_path, "counter", source, [rule], reset=None)
+    outcome = Ward(task, FAST).run()
+    assert outcome.package["verdict"] == "certify"
+    assert outcome.report["rules_checked"]["decimal"] == "proven"

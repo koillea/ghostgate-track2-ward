@@ -1,0 +1,15 @@
+{
+  "about": "Priors learned from scored blind sets. They only change the order in which suspects are examined, never a verdict. Add an entry, with a regression test, for each miss.",
+  "weights": {
+    "equality_with_constant_per_byte": 1.0,
+    "equality_with_32_bit_constant": 2.0,
+    "never_changes": 1.0,
+    "near_protected_asset": 2.0
+  },
+  "misses": [
+    {"set": "blind-1 (2026-12-29)", "case": "case_01", "pattern": "S-box output flipped when its 32-bit input word equals a constant", "needs": "golden model; suspect ranking finds the 32-bit compare", "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"},
+    {"set": "blind-1 (2026-12-29)", "case": "case_02", "pattern": "P-box nibbles swapped when the plaintext equals a 64-bit constant", "needs": "golden model; suspect ranking finds the 64-bit compare", "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"},
+    {"set": "blind-1 (2026-12-29)", "case": "case_05", "pattern": "two-step knock over SPI (two 32-bit magic words) then a constant replaces the result", "needs": "waking suspects step by step on bursty serial runs", "test": "tests/test_pipeline.py::test_two_step_serial_unlock_is_found"},
+    {"set": "blind-1 (2026-12-29)", "case": "case_06", "pattern": "8-sample preamble on I2S (about 4,800 cycles) switches the FIR output to the raw input", "needs": "protocol-shaped stimulus for serial audio; still open", "test": null}
+  ]
+}

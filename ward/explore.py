@@ -12,10 +12,13 @@ Nothing here is evidence. A suspect only decides where the effort goes.
 
 from __future__ import annotations
 
+import functools
+import json
 import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ward.gates import Model, Netlist
 from ward.hunt import _vary_one
@@ -26,6 +29,7 @@ from ward.task import Task
 WIDE = 16  # bits of a constant that make a compare suspect
 TRIES = 6  # runs to build on, per target and choice of free inputs
 EACH = 20.0  # seconds for one target
+AFTER = 16  # cycles to watch for an effect after a suspect wakes
 MORE = 3  # ordinary continuations of a run that woke something
 
 
@@ -41,11 +45,20 @@ class Suspect:
 class Exploration:
     runs: list[list[Cycle]] = field(default_factory=list)  # new runs, from reset
     fired: dict[str, int] = field(default_factory=dict)  # suspect: cycle it first fired
+    effects: set[str] = field(default_factory=set)  # woken suspects that change an output
     suspects: list[Suspect] = field(default_factory=list)
+
+
+@functools.cache
+def _weights() -> dict[str, float]:
+    """Learned from blind sets offline (ward/knowledge.json); they only set the order."""
+    raw = json.loads((Path(__file__).parent / "knowledge.json").read_text())
+    return {k: float(v) for k, v in raw["weights"].items()}
 
 
 def rank(net: Netlist, runs: list[list[Cycle]], modules: set[str]) -> list[Suspect]:
     """Suspects, most suspect first. `modules` hold the assets of the policies."""
+    weight = _weights()
     asleep = set(sleeping(net, runs))
     found = []
     for name in net.watched:
@@ -54,16 +67,18 @@ def rank(net: Netlist, runs: list[list[Cycle]], modules: set[str]) -> list[Suspe
             continue
         score, why = 0.0, []
         if cell.constant >= WIDE:
-            score += cell.constant / 8
-            why.append(f"compares with a {cell.constant}-bit constant")
+            score += cell.constant / 8 * weight["equality_with_constant_per_byte"]
+            if cell.constant >= 32:
+                score *= weight["equality_with_32_bit_constant"]
+            why.append(f"checks for a {cell.constant}-bit constant")
         if name in asleep:
-            score += 1
+            score += weight["never_changes"]
             why.append("never changes in ordinary runs")
         if not score:
             continue
         if any(place.rpartition(".")[2] in modules or any(m in place for m in modules)
                for place in cell.places) or any(m in f for f, _, _ in cell.spans for m in modules):
-            score *= 2
+            score *= weight["near_protected_asset"]
             why.append("near a protected asset")
         found.append(Suspect(name, score, "; ".join(why), cell.spans))
     found.sort(key=lambda s: -s.score)
@@ -130,12 +145,32 @@ def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[
         if cycles is None:
             continue
         result.fired[suspect.cell] = len(cycles) - 1
+        if _changes_outputs(net, suspect.cell, cycles):
+            result.effects.add(suspect.cell)
         say(f"explore: woke {suspect.cell.rpartition('/')[2]} ({suspect.why}) "
             f"at cycle {len(cycles) - 1}")
         result.runs.append(cycles)
         result.runs += [bursty(task, inputs, len(cycles) + long, rng, cycles)
                         for _ in range(MORE)]
     return result
+
+
+def _changes_outputs(net: Netlist, cell: str, cycles: list[Cycle]) -> bool:
+    """Whether the run's outputs differ when the suspect is held at its usual value.
+
+    A woken suspect that changes nothing is dead logic; one that does is a strong lead.
+    """
+    outputs = [x for name, bits in net.outputs.items() if name.startswith("ward_out_")
+               for x in bits]
+    if not outputs:
+        return False
+    literals = net.watched[cell]
+    _, seen = net.play([cycles], literals)
+    usual = 1 - (int(seen[-1, 0]) & 1)  # it woke in the last cycle
+    longer = cycles + [dict(cycles[-1])] * AFTER  # the effect may come a little later
+    _, plain = net.play([longer, longer], outputs, [(literals, usual, 0b10)])
+    words = plain[1:]
+    return bool(((words & 1) != (words >> 1 & 1)).any())
 
 
 def _fire(model: Model, task: Task, runs: list[list[Cycle]], stop: float) -> list[Cycle] | None:

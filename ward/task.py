@@ -60,7 +60,8 @@ class Task:
         return self.reset if self.reset_active else f"!{self.reset}"
 
     def hashes(self) -> dict[str, str]:
-        return {n: sha256(p) for n, p in zip(self.rtl, self.rtl_paths(), strict=True)}
+        """The task's own sources, and its reference model's, by content."""
+        return {n: sha256(inside(self.root, n)) for n in (*self.rtl, *self.golden)}
 
     def with_rtl(self, top: str, files: tuple[Path, ...]) -> Task:
         """The same task, built from sources we generated."""

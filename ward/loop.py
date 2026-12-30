@@ -173,10 +173,13 @@ class Ward:
         seconds = min(EXPLORE * self.settings.seconds, self.left() * EXPLORE)
         found = explore(self.task, net, ordinary, modules, seconds, self.settings.seed, self.say)
         self.suspects = [{"cell": s.cell.rpartition("/")[2], "why": s.why,
-                          "lines": [list(x) for x in s.lines], "woken": s.cell in found.fired}
+                          "lines": [list(x) for x in s.lines], "woken": s.cell in found.fired,
+                          "changes_outputs": s.cell in found.effects}
                          for s in found.suspects[:20]]
         self.say(f"explore: {len(found.suspects)} suspects, woke {len(found.fired)}, "
-                 f"{len(found.runs)} new runs")
+                 f"{len(found.effects)} of them change an output, {len(found.runs)} new runs")
+        # Shown first in the report: woken suspects that change what the design outputs.
+        self.suspects.sort(key=lambda s: not s["changes_outputs"])
         return found.runs
 
     def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:

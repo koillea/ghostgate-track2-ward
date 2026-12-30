@@ -217,6 +217,8 @@ def play(graph: Graph, inputs: list[Input], latches: list[Latch], runs: list[lis
          ) -> tuple[Words, Words]:
     if len(runs) > 64:
         raise ValueError("at most 64 runs at a time")
+    if not any(runs):
+        return np.zeros((0, len(latches)), np.uint64), np.zeros((0, len(watch)), np.uint64)
     length = max(map(len, runs))
     drive = np.zeros((length, len(inputs)), np.uint64)
     for k, i in enumerate(inputs):

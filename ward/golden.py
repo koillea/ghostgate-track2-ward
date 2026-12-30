@@ -56,7 +56,7 @@ def with_golden(task: Task) -> Task:
         f"module {TOP} (\n  " + ",\n  ".join(ports) + "\n);",
         *inner,
         f"  {task.top} dut ({', '.join(both)});",
-        f"  {PREFIX}{task.golden_top or task.top} ref ({', '.join(ref)});",
+        f"  {PREFIX}{task.golden_top or task.top} ward_ref ({', '.join(ref)});",
         "  reg ward_awake = 1'b0;",
         f"  always @(posedge {task.clock}) ward_awake <= {awake};",
         f"  wire ward_same = {same};",
