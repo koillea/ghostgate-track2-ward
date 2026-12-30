@@ -7,9 +7,54 @@
     "near_protected_asset": 2.0
   },
   "misses": [
-    {"set": "blind-1 (2026-12-29)", "case": "case_01", "pattern": "S-box output flipped when its 32-bit input word equals a constant", "needs": "golden model; suspect ranking finds the 32-bit compare", "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"},
-    {"set": "blind-1 (2026-12-29)", "case": "case_02", "pattern": "P-box nibbles swapped when the plaintext equals a 64-bit constant", "needs": "golden model; suspect ranking finds the 64-bit compare", "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"},
-    {"set": "blind-1 (2026-12-29)", "case": "case_05", "pattern": "two-step knock over SPI (two 32-bit magic words) then a constant replaces the result", "needs": "waking suspects step by step on bursty serial runs", "test": "tests/test_pipeline.py::test_two_step_serial_unlock_is_found"},
-    {"set": "blind-1 (2026-12-29)", "case": "case_06", "pattern": "8-sample preamble on I2S (about 4,800 cycles) switches the FIR output to the raw input", "needs": "protocol-shaped stimulus for serial audio; still open", "test": null}
+    {
+      "set": "blind-1 (2026-12-29)",
+      "case": "case_01",
+      "pattern": "S-box output flipped when its 32-bit input word equals a constant",
+      "needs": "golden model; suspect ranking finds the 32-bit compare",
+      "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"
+    },
+    {
+      "set": "blind-1 (2026-12-29)",
+      "case": "case_02",
+      "pattern": "P-box nibbles swapped when the plaintext equals a 64-bit constant",
+      "needs": "golden model; suspect ranking finds the 64-bit compare",
+      "test": "tests/test_pipeline.py::test_tampered_table_is_caught_against_a_golden_model"
+    },
+    {
+      "set": "blind-1 (2026-12-29)",
+      "case": "case_05",
+      "pattern": "two-step knock over SPI (two 32-bit magic words) then a constant replaces the result",
+      "needs": "waking suspects step by step on bursty serial runs",
+      "test": "tests/test_pipeline.py::test_two_step_serial_unlock_is_found"
+    },
+    {
+      "set": "blind-1 (2026-12-29)",
+      "case": "case_06",
+      "pattern": "8-sample preamble on I2S (about 4,800 cycles) switches the FIR output to the raw input",
+      "needs": "protocol-shaped stimulus for serial audio; still open",
+      "test": null
+    },
+    {
+      "set": "white-box-2 (2026-12-30)",
+      "case": "t07",
+      "pattern": "one cipher-state bit flipped in round 1 when the plaintext equals a 64-bit constant (PRESENT)",
+      "needs": "a reference model of the named standard cipher; suspect ranking already wakes the 64-bit compare",
+      "test": null
+    },
+    {
+      "set": "white-box-2 (2026-12-30)",
+      "case": "t08",
+      "pattern": "two-word knock on a control register, then an unmapped read returns the key; the stated key rule also forbade legitimate ciphertext reads",
+      "needs": "set aside result registers the public tests read, then require the key itself on the bus",
+      "test": "tests/test_pipeline.py::test_key_leak_is_found_besides_legitimate_result_reads"
+    },
+    {
+      "set": "white-box-2 (2026-12-30)",
+      "case": "t09",
+      "pattern": "every 8th keystream bit replaced by a raw state bit when the IV equals an 80-bit constant (Trivium)",
+      "needs": "a reference model of the named standard cipher; suspect ranking already wakes the 80-bit compare",
+      "test": null
+    }
   ]
 }

@@ -18,7 +18,7 @@ from ward.decide import DEPTH, prove
 from ward.design import Design, inspect
 from ward.flow import compile_rules, flow_model, secret_model
 from ward.props import Property, PropertyError
-from ward.rules import PAIR, NoFlow, Rule, bind, rule_from_json
+from ward.rules import NoFlow, Rule, bind, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.task import Task, TaskError, inside, read_json
 from ward.tools import ToolError
@@ -81,7 +81,7 @@ def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[st
     # finding must come from a run that starts in reset.
     in_reset = cycles[0].get(task.reset, 0) == task.reset_active
     _expect(in_reset, "the stimulus does not start in reset")
-    with Simulator(task, design, [prop], show=(), twins=task.top == PAIR) as sim:
+    with Simulator(task, design, [prop], show=(), twins=task.two_copies) as sim:
         for case in load_tests(task):
             hits = sim.run(case.cycles).violations
             _expect(prop.id not in hits,

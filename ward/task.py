@@ -50,6 +50,12 @@ class Task:
         return list(self.generated) or [inside(self.root, name) for name in self.rtl]
 
     @property
+    def two_copies(self) -> bool:
+        """Whether the top holds two designs side by side. Both must power up alike, or
+        what one holds but never set would look like a difference."""
+        return self.top in ("ward_pair", "ward_with_golden")
+
+    @property
     def has_reset(self) -> bool:
         return self.reset != NO_RESET
 

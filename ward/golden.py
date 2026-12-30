@@ -26,7 +26,8 @@ def _renamed(text: str, names: set[str]) -> str:
     """The reference's modules under other names, so both can live in one design."""
     for name in names:
         text = re.sub(rf"\bmodule(\s+){name}\b", rf"module\1{PREFIX}{name}", text)
-        text = re.sub(rf"(^\s*){name}(\s*(?:#|[A-Za-z_\\]))", rf"\1{PREFIX}{name}\2", text,
+        # An instance: the module's name, then parameters or the instance's name.
+        text = re.sub(rf"(^\s*){name}(\s*#|\s+[A-Za-z_\\])", rf"\1{PREFIX}{name}\2", text,
                       flags=re.M)
     return text
 

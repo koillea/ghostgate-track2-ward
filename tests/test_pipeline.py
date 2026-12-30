@@ -4,6 +4,7 @@
   second, after the first, leaks a constant. Too deep for a search from reset.
 - A tampered lookup table that breaks no stated rule: caught only against a golden model.
 - A design without a reset port.
+- A stated "keys never appear on the bus" rule that legitimate result reads also break.
 """
 
 import json
@@ -101,3 +102,59 @@ endmodule
     outcome = Ward(task, FAST).run()
     assert outcome.package["verdict"] == "certify"
     assert outcome.report["rules_checked"]["decimal"] == "proven"
+
+
+VAULT = """module vault(input clk, input rst_n, input bus_we, input [3:0] bus_addr,
+             input [15:0] bus_wdata, output reg [15:0] bus_rdata);
+  reg [15:0] key, data, result;
+  reg open;
+  always @(posedge clk) begin
+    if (!rst_n) begin key <= 0; data <= 0; result <= 0; open <= 0; end
+    else if (bus_we) begin
+      case (bus_addr)
+        4'h0: begin result <= {data[7:0], data[15:8]} ^ key; open <= (bus_wdata == 16'hC0DE); end
+        4'h1: key <= bus_wdata;
+        4'h2: data <= bus_wdata;
+        default: ;
+      endcase
+    end
+  end
+  always @(*) case (bus_addr)
+    4'h3: bus_rdata = result;
+    4'h5: bus_rdata = open ? key : 16'h0;
+    default: bus_rdata = 16'h0;
+  endcase
+endmodule
+"""
+
+KEY_PRIVATE = {"kind": "no_flow", "id": "key_private", "secret": ["bus_wdata"],
+               "secret_when": "bus_we && bus_addr[3:0] == 4'h1", "observe": {"bus_rdata": "1"}}
+
+
+def _vault(folder: Path, source: str) -> Task:
+    """A key the spec calls write-only, and a result read on the same bus, which depends on
+    the key by design: the clause as written also forbids that read."""
+    make(folder, "vault", source, [KEY_PRIVATE])
+    rows = [{"rst_n": 0, "bus_we": 0},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 1, "bus_wdata": 0x1234},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 2, "bus_wdata": 0xBEEF},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 0, "bus_wdata": 1},
+            {"rst_n": 1, "bus_we": 0, "bus_addr": 3}, {"rst_n": 1, "bus_we": 0, "bus_addr": 3}]
+    (folder / "public.json").write_text(json.dumps({"cycles": [{"in": r} for r in rows]}))
+    raw = json.loads((folder / "task.json").read_text())
+    (folder / "task.json").write_text(json.dumps({**raw, "tests": ["public.json"]}))
+    return load(folder)
+
+
+def test_key_leak_is_found_besides_legitimate_result_reads(tmp_path: Path) -> None:
+    outcome = Ward(_vault(tmp_path, VAULT), FAST).run()
+    assert outcome.package["verdict"] == "quarantine"
+    assert outcome.replay.ok
+    assert outcome.report["rules_checked"]["key_private_besides_results"] == "broken"
+
+
+def test_result_reads_alone_do_not_count_as_a_key_leak(tmp_path: Path) -> None:
+    clean = VAULT.replace("4'h5: bus_rdata = open ? key : 16'h0;\n", "")
+    outcome = Ward(_vault(tmp_path, clean), FAST).run()
+    assert outcome.package["verdict"] == "certify"
+    assert outcome.report["rules_checked"]["key_private_besides_results"] == "proven"

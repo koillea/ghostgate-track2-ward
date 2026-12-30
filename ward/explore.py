@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from ward.gates import Model, Netlist
 from ward.hunt import _vary_one
 from ward.localize import sleeping
@@ -29,6 +31,7 @@ from ward.task import Task
 WIDE = 16  # bits of a constant that make a compare suspect
 TRIES = 6  # runs to build on, per target and choice of free inputs
 EACH = 20.0  # seconds for one target
+REST = 1500  # cycles of the original run kept after the waking cycle
 AFTER = 16  # cycles to watch for an effect after a suspect wakes
 MORE = 3  # ordinary continuations of a run that woke something
 
@@ -137,43 +140,54 @@ def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[
             break
         literal = net.watched[suspect.cell][0]
         model = Model(net.graph, net.inputs, net.latches, literal).reduced()
-        candidates = (result.runs[-TRIES:] + pool[:TRIES])[: 2 * TRIES]
+        # Build on real use first (the public tests load data and start operations), then
+        # on runs that woke something, then on bursty runs for serial designs.
+        fresh = [r for r in result.runs[len(pool):]][-TRIES:]
+        candidates = ordinary[:TRIES] + fresh + pool[:TRIES]
         _, seen = model.simulate(candidates[:64])
         if seen.any():
             continue  # it already wakes in one of these runs
-        cycles = _fire(model, task, candidates, min(stop, time.monotonic() + EACH))
-        if cycles is None:
+        # The strongest suspects get more time.
+        each = EACH * (3 if suspect is targets[0] or suspect.score >= 8 else 1)
+        fired = _fire(model, task, candidates, min(stop, time.monotonic() + each))
+        if fired is None:
             continue
+        cycles, source = fired
         result.fired[suspect.cell] = len(cycles) - 1
-        if _changes_outputs(net, suspect.cell, cycles):
+        # Its effect may come later, when the run it was built on starts or reads out.
+        rest = [dict(r) for r in source[len(cycles):len(cycles) + REST]]
+        if _changes_outputs(net, suspect.cell, cycles, rest):
             result.effects.add(suspect.cell)
         say(f"explore: woke {suspect.cell.rpartition('/')[2]} ({suspect.why}) "
             f"at cycle {len(cycles) - 1}")
         result.runs.append(cycles)
+        # The rest of the run it was built on: a public test reads out its results.
+        result.runs.append(cycles + [dict(r) for r in source[len(cycles):]])
         result.runs += [bursty(task, inputs, len(cycles) + long, rng, cycles)
                         for _ in range(MORE)]
     return result
 
 
-def _changes_outputs(net: Netlist, cell: str, cycles: list[Cycle]) -> bool:
-    """Whether the run's outputs differ when the suspect is held at its usual value.
-
-    A woken suspect that changes nothing is dead logic; one that does is a strong lead.
-    """
+def _changes_outputs(net: Netlist, cell: str, cycles: list[Cycle],
+                     rest: list[Cycle] | None = None) -> bool:
+    """Whether the run's outputs or registers differ when the suspect is held at its
+    usual value. A woken suspect that changes nothing is dead logic; one that does is a
+    strong lead."""
     outputs = [x for name, bits in net.outputs.items() if name.startswith("ward_out_")
                for x in bits]
-    if not outputs:
-        return False
     literals = net.watched[cell]
     _, seen = net.play([cycles], literals)
     usual = 1 - (int(seen[-1, 0]) & 1)  # it woke in the last cycle
-    longer = cycles + [dict(cycles[-1])] * AFTER  # the effect may come a little later
-    _, plain = net.play([longer, longer], outputs, [(literals, usual, 0b10)])
-    words = plain[1:]
+    # Held at its usual value for the whole run; it had that value until the last cycle.
+    longer = cycles + (rest or []) + [dict(cycles[-1])] * AFTER
+    states, plain = net.play([longer, longer], outputs, [(literals, usual, 0b10)])
+    words = np.concatenate([plain[1:], states[1:]], axis=1)
     return bool(((words & 1) != (words >> 1 & 1)).any())
 
 
-def _fire(model: Model, task: Task, runs: list[list[Cycle]], stop: float) -> list[Cycle] | None:
+def _fire(model: Model, task: Task, runs: list[list[Cycle]],
+          stop: float) -> tuple[list[Cycle], list[Cycle]] | None:
+    """A run that wakes the target, and the run it was built on."""
     states, _ = model.simulate(runs[:64])
     for free in _free_sets(model, task):
         for r, run in enumerate(runs[:64]):
@@ -182,5 +196,5 @@ def _fire(model: Model, task: Task, runs: list[list[Cycle]], stop: float) -> lis
             start = [int(word) >> r & 1 for word in states[0]]
             found = _vary_one(model, run, start, free, stop)
             if found:
-                return found
+                return found, run
     return None

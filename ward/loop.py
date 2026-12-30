@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -25,7 +26,7 @@ from ward.localize import causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
-from ward.rules import PAIR, Rule, bind, rule_from_json, rules_of
+from ward.rules import NoFlow, Rule, bind, rule_from_json, rules_of
 from ward.sim import Cycle, Simulator
 from ward.stimulus import Player
 from ward.strength import Strength, score
@@ -174,12 +175,13 @@ class Ward:
         found = explore(self.task, net, ordinary, modules, seconds, self.settings.seed, self.say)
         self.suspects = [{"cell": s.cell.rpartition("/")[2], "why": s.why,
                           "lines": [list(x) for x in s.lines], "woken": s.cell in found.fired,
-                          "changes_outputs": s.cell in found.effects}
+                          "has_effect": s.cell in found.effects}
                          for s in found.suspects[:20]]
         self.say(f"explore: {len(found.suspects)} suspects, woke {len(found.fired)}, "
-                 f"{len(found.effects)} of them change an output, {len(found.runs)} new runs")
-        # Shown first in the report: woken suspects that change what the design outputs.
-        self.suspects.sort(key=lambda s: not s["changes_outputs"])
+                 f"{len(found.effects)} of them change the design's state, "
+                 f"{len(found.runs)} new runs")
+        # Shown first in the report: woken suspects that change what the design does.
+        self.suspects.sort(key=lambda s: not s["has_effect"])
         return found.runs
 
     def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:
@@ -234,17 +236,40 @@ class Ward:
         task, paired, _ = bound[0]
         results = []
         with Simulator(task, paired, [prop for _, _, prop in bound], show=(),
-                       twins=task.top == PAIR) as sim:
+                       twins=task.two_copies) as sim:
             broken: dict[str, dict[int, int]] = {rule.id: {} for rule in group}
+            public_hits: dict[str, list[tuple[int, int]]] = {rule.id: [] for rule in group}
             for index, cycles in enumerate(self._with_secrets(group, design, ordinary)):
                 for rule_id, hits in sim.run(cycles).violations.items():
                     broken[rule_id][index] = hits[0]
+                    if index < len(public):
+                        public_hits[rule_id] += [(index, hit) for hit in hits]
             left = []
             for rule in group:
                 runs = broken[rule.id]
-                if any(i < len(public) for i in runs):
+                narrowed = (_declassified(rule, design, public, public_hits[rule.id])
+                            if rule.id in trusted and any(i < len(public) for i in runs)
+                            else None)
+                if narrowed is not None:
+                    self.say(f"{rule.id}: public tests read the secret's legitimate results at "
+                             f"{narrowed[1]}; checking every other read")
+                    trusted.add(narrowed[0].id)
+                    for study in self._study(design, [narrowed[0]], trusted, public, ordinary,
+                                             work.parent / f"{work.name}_narrowed"):
+                        if study.finding and not self._verbatim(design, study.finding):
+                            # It only shows a value that depends on the secret, such as a
+                            # result register the public tests never read. That is no proof
+                            # that the secret itself appears.
+                            self.note(f"{narrowed[0].id}: a read depends on the secret but "
+                                      "does not show it; not a break of the stated text")
+                            self.checked[narrowed[0].id] = "could not be checked"
+                            continue
+                        results.append(study)
+                    self.checked.setdefault(rule.id, f"narrowed to {narrowed[0].id}")
+                elif any(i < len(public) for i in runs):
                     self.note(f"{rule.id}: fails on the public tests, so it misreads the spec; "
                               "dropped")
+                    self.checked[rule.id] = "could not be checked"
                 elif runs and rule.id not in trusted:
                     # Hidden trojans stay quiet in ordinary use. A suggested rule that
                     # ordinary use breaks is far more likely to be a wrong rule.
@@ -264,6 +289,35 @@ class Ward:
             for rule in left:
                 results.append(self._decide(net, rule, sim, ordinary))
         return results
+
+    def _verbatim(self, design: Design, found: Finding) -> bool:
+        """Whether a narrowed rule's break shows a secret word itself on an observed output,
+        in the witness or in the witness with fresh secret words."""
+        rule = found.rule
+        if not isinstance(rule, NoFlow):
+            return True
+        plain = [{k: v for k, v in row.items() if not k.endswith("_ward_b")}
+                 for row in found.cycles]
+        shown = tuple(name for name, _ in rule.observe)
+        rng = random.Random(7)
+        # The testbench drives inputs from registers named i_<input>.
+        when_tb = re.sub(r"\b(\w+)\b", lambda m: f"i_{m[1]}" if m[1] in design.inputs
+                         else m[1], rule.secret_when)
+        with Simulator(self.task, design, [], watch=when_tb, show=shown) as sim:
+            when = [row.get("ward_probe", 0) for row in sim.run(plain).outputs]
+            tries = [plain]
+            for _ in range(2):
+                tries.append([{**row, **{n: rng.getrandbits(design.inputs[n]) | 1
+                                         for n in rule.secret}} if when[i] else row
+                              for i, row in enumerate(plain)])
+            for cycles in tries:
+                trace = sim.run(cycles).outputs
+                words = {cycles[i].get(n, 0) for i in range(len(cycles)) if when[i]
+                         for n in rule.secret} - {0}
+                for row in trace[: found.cycle + 2]:
+                    if any(row.get(name) in words for name in shown):
+                        return True
+        return False
 
     @staticmethod
     def _with_secrets(group: list[Rule], design: Design,
@@ -378,7 +432,8 @@ class Ward:
     def _assets(self, design: Design, rule: Rule) -> dict[str, list[int]]:
         """Fallback location: where the registers named in the clause are declared."""
         assets = next(c.assets for c in self.task.clauses if c.id == rule.clause)
-        names = dict(zip(map(str, self.task.rtl_paths()), self.task.rtl, strict=True))
+        # A golden model's sources come after the design's, so they are left out here.
+        names = dict(zip(map(str, self.task.rtl_paths()), self.task.rtl, strict=False))
         lines: dict[str, list[int]] = {}
         for register in design.registers:
             file, _, where = register.source.split("|")[0].rpartition(":")
@@ -439,3 +494,45 @@ class Ward:
                                   "visible_missed": len(missed),
                                   "caught": {k: len(v) for k, v in strength["caught"].items()}}
         return Outcome(pack, result, report)
+
+
+# At most this many read addresses may be set aside before a rule counts as misread.
+DECLASSIFY = 16
+NARROWED = "_besides_results"
+
+
+def _declassified(rule: Rule, design: Design, public: list[list[Cycle]],
+                  hits: list[tuple[int, int]]) -> tuple[NoFlow, str] | None:
+    """A stated no-flow rule that the public tests break, narrowed to the reads they don't.
+
+    A clause like "keys never appear on the read bus" is often written without saying that
+    ciphertext, which depends on the key by design, is also read there. The public tests
+    show which read addresses legitimately carry results: those are set aside and every
+    other read is still checked. The rule keeps its clause, so a later break is a break of
+    the stated text (a key turning up at an address the spec never lets it reach).
+    """
+    if not isinstance(rule, NoFlow) or rule.id.endswith(NARROWED) or not hits:
+        return None
+    selectors = [n for n in design.inputs
+                 if "addr" in n.lower() and n not in rule.secret and design.inputs[n] > 1]
+    if len(selectors) != 1:
+        return None
+    selector = selectors[0]
+    seen: set[int] = set()
+    for index, hit in hits:
+        seen.add(public[index][hit].get(selector, 0))
+    if len(seen) > DECLASSIFY:
+        return None
+    # Compare only the address bits that the rule itself decodes (say bus_addr[9:2]):
+    # reads at other byte offsets of a result register are the same read.
+    high, low = design.inputs[selector] - 1, 0
+    decoded = re.search(rf"\b{selector}\s*\[(\d+):(\d+)\]", rule.secret_when)
+    if decoded:
+        high, low = int(decoded[1]), int(decoded[2])
+    mask = (1 << (high - low + 1)) - 1
+    seen = {v >> low & mask for v in seen}
+    part = f"{selector}[{high}:{low}]" if decoded else selector
+    aside = " && ".join(f"{part} != {high - low + 1}'h{v:x}" for v in sorted(seen))
+    observe = tuple((name, f"({condition}) && {aside}") for name, condition in rule.observe)
+    shown = ", ".join(f"{part}=0x{v:x}" for v in sorted(seen))
+    return replace(rule, id=rule.id + NARROWED, observe=observe), shown
