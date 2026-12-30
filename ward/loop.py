@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ward import formal
+from ward.budget import Budget, OutOfTime, Spend, install
 from ward.decide import DEPTH, prove, settle
 from ward.design import Design
 from ward.evidence import Replay, package, proof_claim, replay, violation_claim
@@ -39,6 +40,7 @@ MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
 EXPLORE = 0.12  # share of the time for waking suspect logic
 LANES = 64  # runs the gate simulator plays at once
+REPLAYS = 3  # rounds of packing and replaying before only replayed claims are kept
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -51,6 +53,8 @@ class Settings:
     faults: int = 60
     solver_s: int = 120
     seed: int = 1
+    tokens: int = 200_000  # model allowance for the whole run
+    model_calls: int = 40
 
 
 @dataclass
@@ -84,15 +88,28 @@ class Ward:
     model: Model | None = None
     log: Callable[[str], None] = lambda line: None
     notes: list[str] = field(default_factory=list)
+    # Called with a provisional package and report whenever the verdict may have changed,
+    # so that a run stopped by its watchdog still leaves its latest answer behind.
+    checkpoint: Callable[[dict[str, Any], dict[str, Any]], None] = lambda pack, report: None
 
     def __post_init__(self) -> None:
         self.started = time.monotonic()
+        self.budget = Budget(self.settings.seconds, self.settings.tokens,
+                             self.settings.model_calls, self.started)
+        self.spend = Spend(self.budget)
         self.surprises: list[Finding] = []
         self.suspects: list[dict[str, Any]] = []
         self.checked: dict[str, str] = {}  # stated rule: how far it was checked
 
     def left(self) -> float:
-        return self.settings.seconds - (time.monotonic() - self.started)
+        """Seconds left for searching; the reserve for packing evidence is not counted."""
+        return self.budget.left()
+
+    def _out_of_time(self, what: str) -> bool:
+        if self.left() >= 5:
+            return False
+        self.budget.cut(what)
+        return True
 
     def note(self, line: str) -> None:
         self.notes.append(line)
@@ -102,14 +119,19 @@ class Ward:
         self.log(f"[{time.monotonic() - self.started:6.0f}s] {line}")
 
     def run(self) -> Outcome:
-        self.task = with_golden(self.task)
-        with tempfile.TemporaryDirectory(prefix="ward-") as tmp:
-            return self._run(Path(tmp).resolve())
+        install(self.budget)
+        try:
+            self.task = with_golden(self.task)
+            with tempfile.TemporaryDirectory(prefix="ward-") as tmp:
+                return self._run(Path(tmp).resolve())
+        finally:
+            install(None)
 
     # -- stages ---------------------------------------------------------------
 
     def _run(self, work: Path) -> Outcome:
         task, settings = self.task, self.settings
+        self._provisional([], "nothing checked yet")
         found = intake(task)
         for problem in found.problems:
             self.note(f"intake: {problem}")
@@ -134,6 +156,23 @@ class Ward:
             design, rules, trusted, public, ordinary + explored, work)
         usual = {id(r) for r in ordinary}
         ordinary = [r for r in settled if id(r) in usual]
+        self._provisional(findings, "stated rules checked; evidence not replayed yet")
+        try:
+            return self._finish(design, rules, trusted, public, ordinary, findings, proofs,
+                                work)
+        except (ToolError, OutOfTime) as exc:
+            # Out of time, or a tool failed, after the rule checks: what was found stands,
+            # pointed at the assets its clause names.
+            self.note(f"after the rule checks: {str(exc)[-200:]}; packing what was found")
+            self.budget.cut("leads, mining and localization")
+            for finding in findings:
+                finding.lines = finding.lines or self._assets(design, finding.rule)
+            return self._judge([f for f in findings if f.lines], proofs, [], None)
+
+    def _finish(self, design: Design, rules: list[Rule], trusted: set[str],
+                public: list[list[Cycle]], ordinary: list[list[Cycle]], findings: list[Finding],
+                proofs: list[dict[str, Any]], work: Path) -> Outcome:
+        task, settings = self.task, self.settings
         # A failure in a step that only adds to the verdict must not cost the verdict.
         nothing: tuple[list[dict[str, Any]], list[Finding]] = ([], [])
         mined, surprises = self._optional(
@@ -187,15 +226,17 @@ class Ward:
     def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:
         try:
             return step()
-        except (ToolError, PropertyError, MemoryError) as exc:
+        except (ToolError, PropertyError, MemoryError, OutOfTime) as exc:
             self.note(f"{name}: skipped ({str(exc)[-200:]})")
+            if isinstance(exc, OutOfTime) or "time is spent" in str(exc):
+                self.budget.cut(name)
             return otherwise
 
     def _suggest(self, design: Design, known: list[Rule], missed: list[str]) -> list[Rule]:
         assert self.model
         try:
-            new = suggest_rules(self.model, self.task, design, known, missed)
-        except (OSError, KeyError, ValueError, IndexError) as exc:
+            new = suggest_rules(self.model, self.task, design, known, missed, self.spend)
+        except (OSError, KeyError, ValueError, IndexError, OutOfTime) as exc:
             self.note(f"model: no answer ({exc!r})")
             return []
         self.say(f"model: suggested {len(new)} rules")
@@ -208,10 +249,20 @@ class Ward:
         """Prove or break each rule. Also returns the runs in which nothing went wrong."""
         def study(group: list[Rule]) -> list[Study]:
             folder = work / f"rule_{group[0].id}_{len(group)}"
+            if self._out_of_time("rule checks"):
+                for rule in group:
+                    self.checked[rule.id] = "could not be checked"
+                return []
             try:
                 return self._study(design, group, trusted, public, ordinary, folder)
+            except OutOfTime:
+                self.budget.cut("rule checks")
+                for rule in group:
+                    self.checked.setdefault(rule.id, "could not be checked")
+                return []
             except (ToolError, PropertyError) as exc:
-                if len(group) > 1:  # find the one that spoils it for the others
+                if len(group) > 1 and not self._out_of_time("rule checks"):
+                    # find the one that spoils it for the others
                     return [result for rule in group for result in study([rule])]
                 self.note(f"{group[0].id}: unusable ({str(exc)[:200]})")
                 self.checked[group[0].id] = "could not be checked"
@@ -287,6 +338,9 @@ class Ward:
                 return results
             net = compile_rules(self.task, design, left, work)
             for rule in left:
+                if self._out_of_time("rule checks"):
+                    self.checked[rule.id] = "could not be checked"
+                    continue
                 results.append(self._decide(net, rule, sim, ordinary))
         return results
 
@@ -416,6 +470,10 @@ class Ward:
                 ordinary: list[list[Cycle]], design: Design) -> list[Finding]:
         confirmed = []
         for finding in findings:
+            if self._out_of_time("localization"):
+                finding.lines = self._assets(design, finding.rule)
+                confirmed.append(finding)
+                continue
             found = causes(net, finding.rule, finding.cycles, ordinary, self.settings.workers)
             finding.lines = locate(net, found)
             if not finding.lines:
@@ -441,6 +499,19 @@ class Ward:
                 lines.setdefault(names[file], []).append(int(where.split(".")[0]))
         return lines
 
+    def _provisional(self, findings: list[Finding], stage: str) -> None:
+        """Leave the answer so far on disk, in case the run is stopped from outside."""
+        try:
+            claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+            verdict = "quarantine" if claims else "certify"
+            pack = json.loads(json.dumps(package(self.task, verdict, claims)))
+            self.checkpoint(pack, {"verdict": verdict, "provisional": stage,
+                                   "evidence_replays": None, "rules_checked": dict(self.checked),
+                                   "notes": list(self.notes),
+                                   "cost": {"wall_s": round(time.monotonic() - self.started, 1)}})
+        except (OSError, TypeError, ValueError) as exc:
+            self.note(f"checkpoint: not written ({exc!r})")
+
     def _strength(self, verdict: str) -> str | None:
         """How much a certify rests on: every rule proven, or less."""
         if verdict != "certify":
@@ -457,7 +528,8 @@ class Ward:
         """Pack the evidence, replay all of it, and keep only what survives."""
         claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings] + proofs
         result = Replay([])
-        while True:
+        self.budget.finishing = True  # the reserve is for this
+        for round_no in range(REPLAYS):
             broken = any(c["kind"] == "violation" for c in claims)
             pack = json.loads(json.dumps(
                 package(self.task, "quarantine" if broken else "certify", claims)))
@@ -465,6 +537,16 @@ class Ward:
             bad = {o.claim for o in result.outcomes if not o.ok}
             good = [c for i, c in enumerate(claims) if f"claim {i}" not in bad]
             if len(good) == len(claims):
+                break
+            if round_no == REPLAYS - 1:
+                # Never hand in a claim that did not replay.
+                self.note("replay: still failing after the last round; keeping no unchecked "
+                          "claims")
+                claims = good
+                pack = json.loads(json.dumps(package(
+                    self.task, "quarantine" if any(c["kind"] == "violation" for c in good)
+                    else "certify", good)))
+                result = replay(self.task, pack, self.settings.workers)
                 break
             for outcome in result.outcomes:
                 if not outcome.ok:
@@ -486,7 +568,9 @@ class Ward:
             "notes": self.notes,
             "cost": {"wall_s": round(time.monotonic() - self.started, 1),
                      "process_cpu_s": round(cpu, 1),
-                     "tokens": self.model.tokens if self.model else 0},
+                     "tokens": self.spend.tokens, "model_calls": self.spend.calls,
+                     "budget_s": self.settings.seconds,
+                     "cut_short": self.budget.events},
         }
         if strength:
             missed = strength["active"] - set().union(*strength["caught"].values())

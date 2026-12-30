@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ward import budget
+
 
 class ToolError(RuntimeError):
     """A tool could not run, or answered something we cannot interpret."""
@@ -42,6 +44,10 @@ def run(
     if not cwd.is_absolute():
         raise ToolError(f"working directory must be absolute: {cwd}")
     try:
+        timeout = budget.clip(timeout)  # no tool may carry the run past its deadline
+    except budget.OutOfTime as exc:
+        raise ToolError(f"{cmd[0]}: {exc}") from exc
+    try:
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -54,6 +60,7 @@ def run(
     except FileNotFoundError as exc:
         raise ToolError(f"{cmd[0]} is not installed or not on PATH") from exc
     timed_out = False
+    budget.started_tool(proc.pid)
     try:
         raw, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -61,4 +68,6 @@ def run(
         os.killpg(proc.pid, signal.SIGKILL)
         raw, _ = proc.communicate()
         timed_out = True
+    finally:
+        budget.ended_tool(proc.pid)
     return Result(proc.returncode, raw.decode(errors="replace"), timed_out)

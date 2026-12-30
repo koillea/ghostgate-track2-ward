@@ -31,6 +31,7 @@ from ward.task import Task
 WIDE = 16  # bits of a constant that make a compare suspect
 TRIES = 6  # runs to build on, per target and choice of free inputs
 EACH = 20.0  # seconds for one target
+STALL = 10  # suspects in a row that would not wake before exploring stops
 REST = 1500  # cycles of the original run kept after the waking cycle
 AFTER = 16  # cycles to watch for an effect after a suspect wakes
 MORE = 3  # ordinary continuations of a run that woke something
@@ -135,8 +136,12 @@ def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[
     result = Exploration(runs=list(pool))
     result.suspects = rank(net, ordinary + pool, modules)
     targets = [s for s in result.suspects if s.score >= 2][:40]
+    misses = 0
     for suspect in targets:
         if time.monotonic() > stop:
+            break
+        if misses >= STALL:
+            say(f"explore: {STALL} suspects in a row would not wake; stopping early")
             break
         literal = net.watched[suspect.cell][0]
         model = Model(net.graph, net.inputs, net.latches, literal).reduced()
@@ -151,7 +156,9 @@ def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[
         each = EACH * (3 if suspect is targets[0] or suspect.score >= 8 else 1)
         fired = _fire(model, task, candidates, min(stop, time.monotonic() + each))
         if fired is None:
+            misses += 1
             continue
+        misses = 0
         cycles, source = fired
         result.fired[suspect.cell] = len(cycles) - 1
         # Its effect may come later, when the run it was built on starts or reads out.

@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 from pysat.solvers import Glucose4
 
+from ward import budget
 from ward.design import Design
 from ward.gates import Graph, Input, Latch, Model, Netlist, compile_gates
 from ward.props import Property, PropertyError, attach
@@ -280,6 +281,7 @@ def flow_model(net: Netlist, rule: NoFlow, runs: list[list[Cycle]]) -> Model:
 
     with Solver(graph) as solver:
         while True:
+            budget.check()
             changed = spread()
             gaps = {u: gap(changed, after) for u, (_, after) in enumerate(units)
                     if u not in differs}

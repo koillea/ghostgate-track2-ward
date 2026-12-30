@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+from ward import budget
 from ward.gates import Cell, Netlist, Words
 from ward.props import Property
 from ward.rules import Rule
@@ -119,6 +120,7 @@ def causes(net: Netlist, rule: Rule, stimulus: list[Cycle], runs: list[list[Cycl
     per_batch = LANES // size
 
     def cured(batch: list[Choice]) -> list[Choice]:
+        budget.check()
         ties = [(net.watched[c], v, (1 << size) - 1 << k * size)
                 for k, (c, v) in enumerate(batch)]
         bad = failed(net.play(trial * len(batch), watch, ties)[1])
@@ -133,6 +135,7 @@ def causes(net: Netlist, rule: Rule, stimulus: list[Cycle], runs: list[list[Cycl
         usual_state, usual_seen = net.play(some * each, outputs)
 
         def test(batch: list[Choice]) -> list[Choice]:
+            budget.check()
             lanes = (1 << size) - 1
             ties = [(net.watched[c], v, lanes << k * size) for k, (c, v) in enumerate(batch)]
             state, seen = net.play(some * each, outputs, ties)

@@ -18,10 +18,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ward import budget
+from ward.budget import Spend
 from ward.design import Design
 from ward.props import PropertyError
 from ward.rules import Rule, rule_from_json
 from ward.task import Task
+
+ANSWER_TOKENS = 4000  # the most a single answer may use
+LARGEST_FILE = 200_000  # characters; bigger source files are not sent
 
 
 class Model(Protocol):
@@ -38,14 +43,14 @@ class HttpModel:
     tokens: int = 0
 
     def ask(self, system: str, prompt: str) -> str:
-        body = {"model": self.name, "messages": [
+        body = {"model": self.name, "max_tokens": ANSWER_TOKENS, "messages": [
             {"role": "system", "content": system}, {"role": "user", "content": prompt}]}
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         request = urllib.request.Request(
             self.url.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=budget.clip(300)) as response:
             answer = json.load(response)
         self.tokens += int(answer.get("usage", {}).get("total_tokens", 0))
         return str(answer["choices"][0]["message"]["content"])
@@ -89,8 +94,12 @@ def _parse(text: str, taken: set[str], clauses: set[str]) -> list[Rule]:
 
 
 def suggest_rules(model: Model, task: Task, design: Design, known: list[Rule],
-                  missed: list[str]) -> list[Rule]:
-    """Ask, one source file at a time, for rules the spec and threat model call for."""
+                  missed: list[str], spend: Spend | None = None) -> list[Rule]:
+    """Ask, one source file at a time, for rules the spec and threat model call for.
+
+    Within the run's allowance only: a file too big to send is skipped, the model is not
+    asked once the tokens or calls are spent, and the same question is never asked twice.
+    """
     spec = next((p.read_text(errors="replace") for p in (task.root / "spec.md",) if p.is_file()),
                 "")
     clauses = [{"id": c.id, "text": c.text, "assets": c.assets} for c in task.clauses]
@@ -106,5 +115,22 @@ def suggest_rules(model: Model, task: Task, design: Design, known: list[Rule],
     found: list[Rule] = []
     for path in task.rtl_paths():
         text = Path(path).read_text(errors="replace")
-        found += _parse(model.ask(SYSTEM, f"{shared}\nSOURCE {path.name}\n{text}"), taken, ids)
+        if len(text) > LARGEST_FILE:
+            continue
+        prompt = f"{shared}\nSOURCE {path.name}\n{text}"
+        key = hash((SYSTEM, prompt))
+        if spend is not None:
+            if key in spend.seen:
+                found += _parse(spend.seen[key], taken, ids)
+                continue
+            if not spend.allow(len(SYSTEM + prompt) // 3 + ANSWER_TOKENS):
+                break
+            before = model.tokens
+            spend.calls += 1
+        answer = model.ask(SYSTEM, prompt)
+        if spend is not None:
+            spent = model.tokens - before
+            spend.tokens += spent or len(SYSTEM + prompt + answer) // 3
+            spend.seen[key] = answer
+        found += _parse(answer, taken, ids)
     return found
