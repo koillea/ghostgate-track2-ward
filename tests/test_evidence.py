@@ -88,7 +88,6 @@ def test_attack_does_nothing_on_the_clean_design(clean: Task) -> None:
 def test_false_proof_is_rejected(trojaned: Task) -> None:
     found = reasons(trojaned, examples.certify(trojaned))
     assert "the solver says failed" in found
-    assert "no proof covers: C1" in found
 
 
 def test_proof_that_never_applies_is_rejected(clean: Task) -> None:
@@ -115,5 +114,8 @@ def test_result_that_depends_on_power_up_values_is_rejected(clean: Task) -> None
     assert "the stimulus does not break the property" in reasons(clean, pack)
 
 
-def test_empty_package_is_rejected(clean: Task) -> None:
-    assert "no proof covers: C1, C2, C3" in reasons(clean, package(clean, "certify", []))
+def test_certify_without_proofs_says_so(clean: Task) -> None:
+    """A certify with no proofs is weak, not false: it replays, and says what it lacks."""
+    result = replay(clean, json.loads(json.dumps(package(clean, "certify", []))))
+    assert result.ok
+    assert "no proof for C1, C2, C3" in result.outcomes[-1].reason

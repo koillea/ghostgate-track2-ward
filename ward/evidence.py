@@ -138,7 +138,10 @@ def _verdict(task: Task, pack: dict[str, Any], good: list[dict[str, Any]]) -> st
     _expect("violation" not in kinds, "the package certifies a design it shows to be broken")
     covered = {c["rule"]["clause"] for c in good if c["kind"] == "proof"}
     missing = [c.id for c in task.clauses if c.id not in covered]
-    _expect(not missing, f"no proof covers: {', '.join(missing)}")
+    # A clause without a proof makes a weaker certify, not a false one: the report says
+    # how strong it is. Every claim that is made must still replay.
+    if missing:
+        return f"no violation; no proof for {', '.join(missing)}"
     return "every threat-model clause has a proof"
 
 

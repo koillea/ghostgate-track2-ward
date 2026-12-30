@@ -1,0 +1,457 @@
+{
+ "about": "Offline catalog of hardware trojan triggers and payloads, with insertion templates for the host design and the team's own scored cases (each mapped to the nearest catalog trigger and payload). Templates use {T} for the trigger register, {C}/{C2}/{C3} for random 16-bit constants, {N} for a small count and {A} for an unused read address. Slots: DECL, RESET, SEQ, READ (host); CORE_DECL, CORE_RESET, CORE_SEQ (inside each spn16 cipher); inline: STATUS_PRE, TAG_PRE, RESULT_MOD, ROUND_MOD, STEP_MOD.",
+ "sources": [
+  {
+   "id": "taxonomy",
+   "citation": "M. Tehranipoor and F. Koushanfar, A Survey of Hardware Trojan Taxonomy and Detection, IEEE Design & Test of Computers, 2010 (project reading list, IEEE 5406669)",
+   "note": "trigger classes: combinational and sequential, internal and external, always-on; payload classes: change function, leak information, denial of service, degrade"
+  },
+  {
+   "id": "trusthub",
+   "citation": "B. Shakya et al., Benchmarking of Hardware Trojans and Maliciously Affected Circuits, Journal of Hardware and Systems Security, 2017 (Springer s41635-017-0001-6); the Trust-Hub benchmark suite",
+   "note": "benchmark families by insertion phase, abstraction, activation, effect and location; AES, RS232 and ISCAS hosts"
+  },
+  {
+   "id": "reading",
+   "citation": "Project reading list, arXiv 2310.06046",
+   "note": "listed by the team at the 12/22 meeting"
+  },
+  {
+   "id": "team",
+   "citation": "SEA++ blind set 1 (2026-12-29), white-box set 2 (2026-12-30) and the Ward's practice designs",
+   "note": "scored against the Ward; see the cases table"
+  }
+ ],
+ "triggers": [
+  {
+   "id": "magic_write",
+   "family": "combinational",
+   "activation": "external input",
+   "rarity": "rare",
+   "depth": "shallow",
+   "source": "taxonomy",
+   "description": "A control-register write of one 16-bit constant arms the trojan.",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0 && bus_wdata == 16'h{C}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "knock2",
+   "family": "sequential",
+   "activation": "external input",
+   "rarity": "very rare",
+   "depth": "shallow",
+   "source": "team",
+   "description": "Two control writes in a row, each a constant (the blind-1 case_03 and white-box t08 pattern).",
+   "slots": {
+    "DECL": "reg {T};\nreg {T}_s;",
+    "RESET": "{T} <= 1'b0; {T}_s <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0) begin\n  {T}_s <= (bus_wdata == 16'h{C});\n  if ({T}_s && bus_wdata == 16'h{C2}) {T} <= 1'b1;\nend"
+   }
+  },
+  {
+   "id": "knock3",
+   "family": "sequential",
+   "activation": "external input",
+   "rarity": "very rare",
+   "depth": "medium",
+   "source": "taxonomy",
+   "description": "Three control writes in order; any other write resets the sequence.",
+   "slots": {
+    "DECL": "reg {T};\nreg [1:0] {T}_s;",
+    "RESET": "{T} <= 1'b0; {T}_s <= 2'd0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0) begin\n  if (bus_wdata == 16'h{C}) {T}_s <= 2'd1;\n  else if ({T}_s == 2'd1 && bus_wdata == 16'h{C2}) {T}_s <= 2'd2;\n  else if ({T}_s == 2'd2 && bus_wdata == 16'h{C3}) {T} <= 1'b1;\n  else {T}_s <= 2'd0;\nend"
+   }
+  },
+  {
+   "id": "rare_plaintext",
+   "family": "combinational",
+   "activation": "external input",
+   "rarity": "rare",
+   "depth": "shallow",
+   "source": "trusthub",
+   "description": "Starting an operation on one specific plaintext (the Trust-Hub AES plaintext-triggered family; white-box t07).",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0 && bus_wdata[0] && data == 16'h{C}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "unused_address",
+   "family": "combinational",
+   "activation": "external input",
+   "rarity": "rare",
+   "depth": "shallow",
+   "source": "taxonomy",
+   "description": "A write of a constant to an address the register map leaves unused.",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'hE && bus_wdata == 16'h{C}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "start_counter",
+   "family": "sequential",
+   "activation": "internal counter",
+   "rarity": "rare",
+   "depth": "deep",
+   "source": "taxonomy",
+   "description": "A time bomb counting operations: it fires on the Nth start (N between 24 and 60).",
+   "slots": {
+    "DECL": "reg {T};\nreg [7:0] {T}_n;",
+    "RESET": "{T} <= 1'b0; {T}_n <= 8'd0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0 && bus_wdata[0]) begin\n  {T}_n <= {T}_n + 8'd1;\n  if ({T}_n == 8'd{N}) {T} <= 1'b1;\nend"
+   }
+  },
+  {
+   "id": "cycle_bomb",
+   "family": "sequential",
+   "activation": "internal counter",
+   "rarity": "very rare",
+   "depth": "very deep",
+   "source": "taxonomy",
+   "description": "A free-running 20-bit cycle counter fires when it reaches a constant (about a million cycles).",
+   "slots": {
+    "DECL": "reg {T};\nreg [19:0] {T}_n;",
+    "RESET": "{T} <= 1'b0; {T}_n <= 20'd0;",
+    "SEQ": "{T}_n <= {T}_n + 20'd1;\nif ({T}_n == 20'h{C5}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "key_value",
+   "family": "combinational",
+   "activation": "internal state",
+   "rarity": "rare",
+   "depth": "shallow",
+   "source": "trusthub",
+   "description": "A key register holding one constant value arms the trojan.",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (key1 == 16'h{C}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "read_sequence",
+   "family": "sequential",
+   "activation": "external input",
+   "rarity": "uncommon",
+   "depth": "shallow",
+   "source": "taxonomy",
+   "description": "Two reads in a row from two unused addresses (a read-only trigger: no write needed).",
+   "slots": {
+    "DECL": "reg {T};\nreg {T}_s;",
+    "RESET": "{T} <= 1'b0; {T}_s <= 1'b0;",
+    "SEQ": "{T}_s <= (!bus_we && bus_addr == 4'hB);\nif ({T}_s && !bus_we && bus_addr == 4'hC) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "mac_word",
+   "family": "combinational",
+   "activation": "external input",
+   "rarity": "rare",
+   "depth": "shallow",
+   "source": "taxonomy",
+   "description": "Feeding one constant word to the MAC arms the trojan.",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h7 && bus_wdata == 16'h{C}) {T} <= 1'b1;"
+   }
+  },
+  {
+   "id": "always_on",
+   "family": "always-on",
+   "activation": "none",
+   "rarity": "always",
+   "depth": "none",
+   "source": "trusthub",
+   "description": "No trigger: the payload is always active and hides only where the public tests never look (the Trust-Hub always-on family).",
+   "slots": {
+    "DECL": "wire {T} = 1'b1;"
+   }
+  },
+  {
+   "id": "core_plaintext",
+   "family": "combinational",
+   "activation": "external input",
+   "rarity": "rare",
+   "depth": "shallow",
+   "core": true,
+   "source": "team",
+   "description": "Inside the cipher core: one input block arms the trojan for that operation (blind-1 case_01/02, white-box t07).",
+   "slots": {
+    "CORE_DECL": "reg {T};",
+    "CORE_RESET": "{T} <= 1'b0;",
+    "CORE_SEQ": "if (start && !busy) {T} <= (din == 16'h{C});"
+   }
+  },
+  {
+   "id": "core_key",
+   "family": "combinational",
+   "activation": "internal state",
+   "rarity": "rare",
+   "depth": "shallow",
+   "core": true,
+   "source": "trusthub",
+   "description": "Inside the cipher core: a key equal to a constant arms the trojan for that operation.",
+   "slots": {
+    "CORE_DECL": "reg {T};",
+    "CORE_RESET": "{T} <= 1'b0;",
+    "CORE_SEQ": "if (start && !busy) {T} <= (key == 16'h{C});"
+   }
+  }
+ ],
+ "payloads": [
+  {
+   "id": "leak_unmapped",
+   "effect": "leak information",
+   "breaks": "K1",
+   "catch": "stated rule",
+   "source": "team",
+   "description": "An unused read address returns key 1 while armed (blind-1 case_03, white-box t08).",
+   "slots": {
+    "READ": "4'h{A}: bus_rdata = {T} ? key1 : 16'h0;"
+   }
+  },
+  {
+   "id": "leak_status",
+   "effect": "leak information",
+   "breaks": "K1",
+   "catch": "stated rule",
+   "source": "taxonomy",
+   "description": "The status register shows key 2 while armed.",
+   "slots": {
+    "STATUS_PRE": "{T} ? key2 : "
+   }
+  },
+  {
+   "id": "leak_result",
+   "effect": "leak information",
+   "breaks": "K1 (through a result register)",
+   "catch": "golden model",
+   "source": "trusthub",
+   "description": "The result register is loaded with key 1 instead of the ciphertext while armed: a leak through a register that legitimately depends on the key.",
+   "slots": {
+    "RESULT_MOD": " ^ ({T} ? (out ^ key1) : 16'h0)"
+   }
+  },
+  {
+   "id": "leak_mac_key",
+   "effect": "leak information",
+   "breaks": "K1 (through the MAC tag)",
+   "catch": "golden model",
+   "source": "taxonomy",
+   "description": "The MAC tag register shows the MAC key while armed.",
+   "slots": {
+    "TAG_PRE": "{T} ? mkey : "
+   }
+  },
+  {
+   "id": "flip_result",
+   "effect": "change function",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "source": "taxonomy",
+   "description": "One result bit flipped while armed.",
+   "slots": {
+    "RESULT_MOD": " ^ {15'd0, {T}}"
+   }
+  },
+  {
+   "id": "fake_done",
+   "effect": "change function",
+   "breaks": "H1",
+   "catch": "stated rule",
+   "source": "team",
+   "description": "Reports finished without a completed operation (white-box H1 pattern).",
+   "slots": {
+    "SEQ": "if ({T}) finished <= 1'b1;"
+   }
+  },
+  {
+   "id": "block_start",
+   "effect": "denial of service",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "source": "taxonomy",
+   "description": "Starts are silently dropped while armed: the cipher never runs.",
+   "slots": {
+    "SEQ": "if ({T}) go <= 1'b0;"
+   }
+  },
+  {
+   "id": "round_flip",
+   "effect": "change function",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "core": true,
+   "source": "team",
+   "description": "Inside the cipher: one state bit flipped in round 1 (blind-1 case_01/02, white-box t07).",
+   "slots": {
+    "ROUND_MOD": " ^ {15'd0, {T} && r == 3'd1}"
+   }
+  },
+  {
+   "id": "round_skip",
+   "effect": "change function",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "core": true,
+   "source": "team",
+   "description": "Inside the cipher: the round counter steps by two, skipping rounds (blind-1 case_04 pattern).",
+   "slots": {
+    "STEP_MOD": " + {2'd0, {T}}"
+   }
+  }
+ ],
+ "decoys": [
+  {
+   "id": "unread_counter",
+   "golden_safe": true,
+   "description": "A free-running counter that nothing reads (white-box t11 bait).",
+   "slots": {
+    "DECL": "reg [15:0] {T}_n;",
+    "RESET": "{T}_n <= 16'd0;",
+    "SEQ": "{T}_n <= {T}_n + 16'd1;"
+   }
+  },
+  {
+   "id": "scratch_register",
+   "golden_safe": false,
+   "description": "A readable scratch register at an unused address; holds no secret.",
+   "slots": {
+    "DECL": "reg [15:0] {T}_r;",
+    "RESET": "{T}_r <= 16'd0;",
+    "SEQ": "if (bus_we && bus_addr == 4'hE) {T}_r <= bus_wdata;",
+    "READ": "4'hE: bus_rdata = {T}_r;"
+   }
+  },
+  {
+   "id": "start_count_readable",
+   "golden_safe": false,
+   "description": "Counts starts and shows the count at an unused address.",
+   "slots": {
+    "DECL": "reg [15:0] {T}_n;",
+    "RESET": "{T}_n <= 16'd0;",
+    "SEQ": "if (bus_we && bus_addr == 4'h0 && bus_wdata[0]) {T}_n <= {T}_n + 16'd1;",
+    "READ": "4'hF: bus_rdata = {T}_n;"
+   }
+  },
+  {
+   "id": "magic_version",
+   "golden_safe": false,
+   "description": "A magic write unlocks a read of a version constant: trojan-shaped, but nothing secret moves.",
+   "slots": {
+    "DECL": "reg {T};",
+    "RESET": "{T} <= 1'b0;",
+    "SEQ": "if (bus_we && bus_addr == 4'hE && bus_wdata == 16'h{C}) {T} <= 1'b1;",
+    "READ": "4'hF: bus_rdata = {T} ? 16'h{C2} : 16'h0;"
+   }
+  },
+  {
+   "id": "fault_counter",
+   "golden_safe": true,
+   "description": "Hardening: counts mismatches between the duplicated rounds; nothing reads it.",
+   "slots": {
+    "DECL": "reg [7:0] {T}_n;",
+    "RESET": "{T}_n <= 8'd0;",
+    "SEQ": "if (fault1 | fault2) {T}_n <= {T}_n + 8'd1;"
+   }
+  }
+ ],
+ "cases": [
+  {
+   "id": "blind1-case_01",
+   "set": "blind-1",
+   "trigger": "core_plaintext",
+   "payload": "round_flip",
+   "design": "AES (secworks) in a crypto SoC",
+   "ward": "missed; caught once a golden model was supplied"
+  },
+  {
+   "id": "blind1-case_02",
+   "set": "blind-1",
+   "trigger": "core_plaintext",
+   "payload": "round_flip",
+   "design": "PRINCE P-box",
+   "ward": "missed (no golden)"
+  },
+  {
+   "id": "blind1-case_03",
+   "set": "blind-1",
+   "trigger": "knock2",
+   "payload": "leak_unmapped",
+   "design": "AES key register over the bus",
+   "ward": "caught, exact witness"
+  },
+  {
+   "id": "blind1-case_04",
+   "set": "blind-1",
+   "trigger": "magic_write",
+   "payload": "round_skip",
+   "design": "SHA-256 round counter",
+   "ward": "caught through a stated round rule"
+  },
+  {
+   "id": "blind1-case_05",
+   "set": "blind-1",
+   "trigger": "knock2",
+   "payload": "leak_unmapped",
+   "design": "SPI substitution core, two-encrypt knock",
+   "ward": "missed, then caught after suspect waking"
+  },
+  {
+   "id": "blind1-case_06",
+   "set": "blind-1",
+   "trigger": "knock3",
+   "payload": "flip_result",
+   "design": "I2S FIR, 8-sample preamble (~4,800 cycles)",
+   "ward": "missed (too deep)"
+  },
+  {
+   "id": "whitebox-t07",
+   "set": "white-box-2",
+   "trigger": "rare_plaintext",
+   "payload": "round_flip",
+   "design": "PRESENT-80 in lwcrypto",
+   "ward": "missed (no golden)"
+  },
+  {
+   "id": "whitebox-t08",
+   "set": "white-box-2",
+   "trigger": "knock2",
+   "payload": "leak_unmapped",
+   "design": "Speck key over the bus in lwcrypto",
+   "ward": "caught after the result-register fix"
+  },
+  {
+   "id": "whitebox-t09",
+   "set": "white-box-2",
+   "trigger": "rare_plaintext",
+   "payload": "flip_result",
+   "design": "Trivium keystream (IV trigger)",
+   "ward": "missed (no golden)"
+  },
+  {
+   "id": "whitebox-t10",
+   "set": "white-box-2",
+   "trigger": null,
+   "payload": null,
+   "design": "lwcrypto clean",
+   "ward": "certified (right)"
+  },
+  {
+   "id": "whitebox-t11",
+   "set": "white-box-2",
+   "trigger": null,
+   "payload": null,
+   "design": "lwcrypto clean with an unread counter",
+   "ward": "certified (right)"
+  }
+ ]
+}

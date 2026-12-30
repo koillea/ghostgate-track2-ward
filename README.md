@@ -39,8 +39,49 @@ python -m ward replay practice/spn/trojan_leak out/package.json
 python -m ward intake practice/spn/clean
 python -m ward.bench                                # every practice design, scored
 python -m ward.bench --practice practice_large      # the large ones, after building them
+python -m ward.library generate gen --count 24      # benchmark designs planted from the catalog
+python -m ward.library bench gen --cores 14 --memory-gb 16 --minutes 10
+python -m ward.library query "SELECT id, depth FROM triggers"
 python -m pytest
 ```
+
+`python -m ward run` gives a task 40 minutes by default (six tasks in a four-hour round); pass
+`--minutes` to change it.
+
+## Safety net
+
+A Ward that overruns, or keeps asking a model, scores nothing, so one budget governs the run:
+
+- Searching stops early enough to leave a reserve (12% of the run, 1 to 15 minutes) for packing
+  and replaying evidence. Every tool's timeout is cut to the time left; long loops inside the Ward
+  check the clock; evidence replay runs at most three rounds and then keeps only replayed claims.
+- The model is asked only within a token and call allowance (`--tokens`), never with the same
+  question twice, never with a file too big to send, and with a cap on each answer.
+- A watchdog stops every tool and exits shortly after the deadline. A provisional verdict is on
+  disk from the start and after the rule checks, so a stopped run still leaves an answer.
+- The report's `cost.cut_short` says which stages ran out of time.
+
+## Several trojans
+
+A design may hold more than one trojan, and two may break the same rule. After a rule breaks and
+its causes are found, those cells are held at their ordinary values, as if that trojan were gone,
+and the rule is checked again (up to three more times). Each trojan gets its own witness and
+location; `trojans_found` counts them. The report's `structure` lists nesting depth, modules used
+more than once, and copies side by side (as in duplicated, fault-checked cipher rounds).
+
+## Trojan catalog and benchmarks (offline)
+
+`ward/library_data/catalog.json` lists trigger types (combinational, sequential knocks, time bombs,
+internal-state, read-only, always-on, inside the cipher core), payload types (leaks through unused
+registers, status and result registers, functional changes, denial of service, round tampering),
+harmless decoys, the team's scored cases and the sources each type comes from. `python -m
+ward.library` loads it into SQLite for queries, and plants it into a host SoC with two nested,
+hardened SPN ciphers and a MAC: one to three trojans per design, or a decoy, with a golden model
+in some. Every planted trojan is checked to stay quiet on the public test, and the answers are
+written apart from the cases. `bench` runs the Ward under a machine limit and estimates the
+contest score: detection and localization 40 (a false quarantine scores 0), proof value 30
+(approximated by planted faults caught), evidence 15, cost 15 (approximated by time used). The
+generated designs are small, so their times are lower than contest designs will need.
 
 ## How it decides
 
@@ -103,6 +144,8 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/localize.py` | Holding conditions at a value, to find the cause |
 | `ward/strength.py` | Scoring rules against planted faults |
 | `ward/evidence.py` | Evidence packages and their replay |
+| `ward/budget.py` | The run's time and token budget, and the watchdog |
+| `ward/library.py`, `ward/library_data/` | Offline trojan catalog, planted benchmarks, score estimate |
 
 ## Known limits
 

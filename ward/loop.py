@@ -42,6 +42,9 @@ EXPLORE = 0.12  # share of the time for waking suspect logic
 LANES = 64  # runs the gate simulator plays at once
 MORE_PER_RULE = 3  # further trojans looked for behind each broken rule
 REPLAYS = 3  # rounds of packing and replaying before only replayed claims are kept
+REPLAY_DEPTH = 40  # deepest bounded check put in the evidence
+PROOF_S = 20.0  # rough replay seconds of one proof, for one worker
+VIOLATIONS_S = 30.0  # kept free for replaying the findings
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -175,7 +178,11 @@ class Ward:
             self.budget.cut("leads, mining and localization")
             for finding in findings:
                 finding.lines = finding.lines or self._assets(design, finding.rule)
-            return self._judge([f for f in findings if f.lines], proofs, [], None)
+            kept = [f for f in findings if f.lines]
+            try:
+                return self._judge(kept, [], [], None)
+            except (ToolError, OutOfTime) as late:
+                return self._unreplayed(kept, str(late))
 
     def _finish(self, design: Design, rules: list[Rule], trusted: set[str],
                 public: list[list[Cycle]], ordinary: list[list[Cycle]], findings: list[Finding],
@@ -426,7 +433,9 @@ class Ward:
                 f"bmc3 -F {DEPTH} -T 30", 30)[1]
             if reached:
                 mode = "prove" if answer.outcome == formal.PROVEN else "bmc"
-                return Study(None, proof_claim(rule, mode, answer.depth or DEPTH,
+                # A deeper bound than the replay can afford adds risk, not points.
+                depth = min(answer.depth or DEPTH, REPLAY_DEPTH) if mode == "bmc" else DEPTH
+                return Study(None, proof_claim(rule, mode, depth,
                                                answer.outcome), set())
             self.note(f"{rule.id}: never applies, so its proof is worthless; dropped")
             self.checked[rule.id] = "never applies"
@@ -581,12 +590,50 @@ class Ward:
             return "strong: every stated rule proven"
         return "bounded: some rules were only checked for a limited number of cycles from reset"
 
+    def _unreplayed(self, findings: list[Finding], why: str) -> Outcome:
+        """Last resort when not even the replay could run: the findings, unreplayed."""
+        self.note(f"replay: not run ({why[-120:]})")
+        claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+        pack = package(self.task, "quarantine" if claims else "certify", claims)
+        report = {"verdict": pack["verdict"], "evidence_replays": False,
+                  "trojans_found": len(claims), "locations": [f.lines for f in findings],
+                  "rules_checked": self.checked, "notes": self.notes,
+                  "cost": {"wall_s": round(time.monotonic() - self.started, 1),
+                           "tokens": self.spend.tokens, "model_calls": self.spend.calls,
+                           "budget_s": self.settings.seconds, "cut_short": self.budget.events}}
+        return Outcome(pack, Replay([]), report)
+
+    def _affordable(self, proofs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The proofs whose replay fits in the time left; findings always come first.
+
+        A proof that cannot be replayed in time would be dropped anyway, and a replay that
+        overruns can cost the whole package. Bounded checks of two designs side by side
+        (a golden model, a secret) cost the most, so they go first.
+        """
+        def weight(claim: dict[str, Any]) -> float:
+            rule = claim["rule"]
+            heavy = rule.get("kind") == "no_flow" or rule["id"] == "matches_golden"
+            return PROOF_S * (3 if heavy else 1) * (2 if claim["mode"] == "bmc" else 1)
+
+        room = self.budget.left() * self.settings.workers / 2 - VIOLATIONS_S
+        kept, used = [], 0.0
+        for claim in sorted(proofs, key=weight):
+            if used + weight(claim) <= room:
+                kept.append(claim)
+                used += weight(claim)
+        if len(kept) < len(proofs):
+            self.budget.cut("evidence: proofs left out to fit the replay in time")
+            self.note(f"replay: {len(proofs) - len(kept)} proofs left out; no time to replay "
+                      "them")
+        return kept
+
     def _judge(self, findings: list[Finding], proofs: list[dict[str, Any]],
                leads: list[dict[str, Any]], strength: dict[str, Any] | None) -> Outcome:
         """Pack the evidence, replay all of it, and keep only what survives."""
+        self.budget.finishing = True  # the reserve is for this
+        proofs = self._affordable(proofs)
         claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings] + proofs
         result = Replay([])
-        self.budget.finishing = True  # the reserve is for this
         for round_no in range(REPLAYS):
             broken = any(c["kind"] == "violation" for c in claims)
             pack = json.loads(json.dumps(

@@ -13,7 +13,7 @@ build-backend = "setuptools.build_meta"
 packages = ["ward"]
 
 [tool.setuptools.package-data]
-ward = ["knowledge.json"]
+ward = ["knowledge.json", "library_data/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
