@@ -69,6 +69,20 @@ and the rule is checked again (up to three more times). Each trojan gets its own
 location; `trojans_found` counts them. The report's `structure` lists nesting depth, modules used
 more than once, and copies side by side (as in duplicated, fault-checked cipher rounds).
 
+## Reference ciphers (no golden model needed)
+
+When the spec states its function as a formula over standard ciphers, such as
+`ct = Speck64/128_enc(PRESENT-80_enc(pt, kP), kS) XOR Trivium_keystream(kT, iv)[63:0]`, with a bus
+map saying where each value lives, a stated "matches the reference" (`equivalence`) rule becomes
+checkable. `ward/ciphers.py` holds local models of PRESENT-80, Speck 64/128, LEA-128 and Trivium,
+each tested against its official vectors. `ward/reference.py` reads the formula (nested key
+schedules and nested data paths alike), finds how the design packs bits and words by matching its
+results on random runs, then checks the runs a trojan hides from: every wide constant the design
+compares against, written into each field of its width, and several encryptions back to back when
+the spec promises that repeated runs give the same result. A differing result is a `mismatch`
+claim; replay recomputes the expected value from the spec and the models alone. If no packing
+reproduces the design's results, nothing is claimed and the rule is reported as not checked.
+
 ## Trojan catalog and benchmarks (offline)
 
 `ward/library_data/catalog.json` lists trigger types (combinational, sequential knocks, time bombs,
@@ -146,10 +160,15 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/evidence.py` | Evidence packages and their replay |
 | `ward/budget.py` | The run's time and token budget, and the watchdog |
 | `ward/library.py`, `ward/library_data/` | Offline trojan catalog, planted benchmarks, score estimate |
+| `ward/ciphers.py`, `ward/reference.py` | Reference cipher models, and checking results against a spec's formula |
 
 ## Known limits
 
 - Without a checkable rule there is no quarantine, only a report of unusual behavior.
+- The reference check knows four ciphers (no AES or SHA-256 models yet), reads only bus-mapped
+  blocks with a start bit and a done flag, and finds trigger values only where the design compares
+  against a wide constant it states in the source; a computed trigger value would need the solver.
+  Back-to-back runs are checked up to 8 in a row.
 - Designs are read with Yosys's own Verilog reader, with one clock and one reset, and the
   clock must have the same name in every module.
 - Properties are simple clocked assertions, because open-source Yosys does not accept full SVA.

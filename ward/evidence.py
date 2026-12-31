@@ -18,6 +18,7 @@ from ward.decide import DEPTH, prove
 from ward.design import Design, inspect
 from ward.flow import compile_rules, flow_model, secret_model
 from ward.props import Property, PropertyError
+from ward.reference import SpecError, replay_mismatch
 from ward.rules import NoFlow, Rule, bind, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.task import Task, TaskError, inside, read_json
@@ -68,13 +69,29 @@ def package(task: Task, verdict: str, claims: list[dict[str, Any]]) -> dict[str,
     return {"format": FORMAT, "design": task.hashes(), "verdict": verdict, "claims": claims}
 
 
-def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
+def _check_location(task: Task, claim: dict[str, Any]) -> None:
     _expect(bool(claim["location"]), "there is no location")
     for file, lines in claim["location"].items():
         _expect(file in task.rtl, "the location is not a design file")
         length = len(inside(task.root, file).read_text(errors="replace").splitlines())
         _expect(bool(lines) and all(1 <= n <= length for n in lines),
                 "the location is outside the file")
+
+
+def _replay_mismatch(task: Task, design: Design, claim: dict[str, Any]) -> str:
+    """A result that differs from the reference ciphers the spec names."""
+    _check_location(task, claim)
+    try:
+        return replay_mismatch(task, design, claim, SEEDS)
+    except SpecError as exc:
+        raise Rejected(str(exc)) from exc
+
+
+BREAKS = ("violation", "mismatch")  # claims that show the design breaks a stated rule
+
+
+def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
+    _check_location(task, claim)
     cycles = [values(c) for c in claim["stimulus"]]
     _expect(bool(cycles), "the stimulus is empty")
     # The property counts reset as normal operation unless told otherwise, so a
@@ -132,10 +149,11 @@ _KINDS: dict[str, Callable[[Task, Design, Property, dict[str, Any]], str]] = {
 def _verdict(task: Task, pack: dict[str, Any], good: list[dict[str, Any]]) -> str:
     kinds = [c["kind"] for c in good]
     if pack["verdict"] == "quarantine":
-        _expect("violation" in kinds, "quarantine needs a violation that replays")
+        _expect(any(k in BREAKS for k in kinds), "quarantine needs a violation that replays")
         return "quarantine is backed by a violation"
     _expect(pack["verdict"] == "certify", f"unknown verdict: {pack['verdict']}")
-    _expect("violation" not in kinds, "the package certifies a design it shows to be broken")
+    _expect(not any(k in BREAKS for k in kinds),
+            "the package certifies a design it shows to be broken")
     covered = {c["rule"]["clause"] for c in good if c["kind"] == "proof"}
     missing = [c.id for c in task.clauses if c.id not in covered]
     # A clause without a proof makes a weaker certify, not a false one: the report says
@@ -156,6 +174,8 @@ def replay(task: Task, pack: dict[str, Any], workers: int = 4) -> Replay:
 
     def judge(claim: dict[str, Any]) -> tuple[bool, str]:
         try:
+            if claim.get("kind") == "mismatch":
+                return True, _replay_mismatch(task, design, claim)
             rule = rule_from_json(claim["rule"])
             _expect(rule.clause in clauses, f"no such threat-model clause: {rule.clause}")
             _expect(claim["kind"] in _KINDS, f"unknown kind: {claim['kind']}")

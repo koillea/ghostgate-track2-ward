@@ -17,7 +17,7 @@ from ward import formal
 from ward.budget import Budget, OutOfTime, Spend, install
 from ward.decide import DEPTH, prove, settle
 from ward.design import Design
-from ward.evidence import Replay, package, proof_claim, replay, violation_claim
+from ward.evidence import BREAKS, Replay, package, proof_claim, replay, violation_claim
 from ward.explore import explore
 from ward.flow import compile_rules, flow_model, property_model, secret_model
 from ward.gates import Netlist
@@ -27,6 +27,8 @@ from ward.localize import causes, held_causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
+from ward.reference import SpecError, calibrate, equivalence_rules, read_spec, search
+from ward.reference import claim as mismatch_claim
 from ward.rules import FROM_PROSE, NoFlow, Rule, as_written, bind, readable_rules, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.stimulus import Player
@@ -107,6 +109,7 @@ class Ward:
         self.checked: dict[str, str] = {}  # stated rule: how far it was checked
         self.structure: dict[str, Any] = {}
         self.verbatim: set[str] = set()  # rules whose break must show the secret itself
+        self.mismatches: list[dict[str, Any]] = []  # results that differ from the reference
 
     def left(self) -> float:
         """Seconds left for searching; the reserve for packing evidence is not counted."""
@@ -162,7 +165,11 @@ class Ward:
             self.note(f"{rule_id}: its condition is a sentence; checked on every read, and a "
                       "break counts only if the secret word itself appears")
         for rule_id, reason in unread:
-            self.note(f"{rule_id}: cannot be read, so not checked ({reason})")
+            if "kind of rule: equivalence" in reason:
+                self.note(f"{rule_id}: asks for equivalence to a reference; checked against the "
+                          "reference ciphers if the spec names them")
+            else:
+                self.note(f"{rule_id}: cannot be read, so not checked ({reason})")
             self.checked[rule_id] = "could not be checked"
         trusted = {r.id for r in rules}
         if self.model:
@@ -176,6 +183,7 @@ class Ward:
             design, rules, trusted, public, ordinary + explored, work)
         usual = {id(r) for r in ordinary}
         ordinary = [r for r in settled if id(r) in usual]
+        self.mismatches = self._optional("reference", lambda: self._reference(design), [])
         self._provisional(findings, "stated rules checked; evidence not replayed yet")
         try:
             return self._finish(design, rules, trusted, public, ordinary, findings, proofs,
@@ -249,6 +257,33 @@ class Ward:
         # Shown first in the report: woken suspects that change what the design does.
         self.suspects.sort(key=lambda s: not s["has_effect"])
         return found.runs
+
+    def _reference(self, design: Design) -> list[dict[str, Any]]:
+        """Results checked against the standard ciphers the spec names (ward/reference.py).
+
+        Runs after the stated rules: it needs no solver, only simulation, so it is cheap.
+        """
+        if self.task.golden:
+            return []  # a shipped golden model is checked as its own rule
+        claims: list[dict[str, Any]] = []
+        for rule_id, clause in equivalence_rules(self.task):
+            try:
+                spec = read_spec(self.task, design, rule_id, clause)
+                with Simulator(self.task, design, show=(spec.rdata,)) as sim:
+                    cal = calibrate(self.task, spec, sim, self.say)
+                    found, runs = search(self.task, design, spec, sim, cal,
+                                         lambda: self.left() > 30, self.say)
+            except SpecError as exc:
+                self.note(f"{rule_id}: no reference check ({exc})")
+                continue
+            claims += [mismatch_claim(spec, self.task, cal, m) for m in found]
+            if found:
+                self.checked[rule_id] = "broken"
+            else:
+                self.checked[rule_id] = f"sampled: {runs} runs match the reference ciphers"
+            self.note(f"{rule_id}: checked against the reference ciphers on {runs} runs "
+                      f"(trigger values and back-to-back runs); {len(found)} differ")
+        return claims
 
     def _optional(self, name: str, step: Callable[[], T], otherwise: T) -> T:
         try:
@@ -597,6 +632,7 @@ class Ward:
         """Leave the answer so far on disk, in case the run is stopped from outside."""
         try:
             claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+            claims += self.mismatches
             verdict = "quarantine" if claims else "certify"
             pack = json.loads(json.dumps(package(self.task, verdict, claims)))
             self.checkpoint(pack, {"verdict": verdict, "provisional": stage,
@@ -615,15 +651,18 @@ class Ward:
             return "weak: some stated rule was not checked"
         if states <= {"proven"}:
             return "strong: every stated rule proven"
-        return "bounded: some rules were only checked for a limited number of cycles from reset"
+        return ("bounded: some rules were only checked for a limited number of cycles from reset "
+                "or on sampled runs")
 
     def _unreplayed(self, findings: list[Finding], why: str) -> Outcome:
         """Last resort when not even the replay could run: the findings, unreplayed."""
         self.note(f"replay: not run ({why[-120:]})")
         claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+        claims += self.mismatches
         pack = package(self.task, "quarantine" if claims else "certify", claims)
         report = {"verdict": pack["verdict"], "evidence_replays": False,
-                  "trojans_found": len(claims), "locations": [f.lines for f in findings],
+                  "trojans_found": len(claims),
+                  "locations": [c["location"] for c in claims],
                   "rules_checked": self.checked, "notes": self.notes,
                   "cost": {"wall_s": round(time.monotonic() - self.started, 1),
                            "tokens": self.spend.tokens, "model_calls": self.spend.calls,
@@ -659,10 +698,11 @@ class Ward:
         """Pack the evidence, replay all of it, and keep only what survives."""
         self.budget.finishing = True  # the reserve is for this
         proofs = self._affordable(proofs)
-        claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings] + proofs
+        claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+        claims += self.mismatches + proofs
         result = Replay([])
         for round_no in range(REPLAYS):
-            broken = any(c["kind"] == "violation" for c in claims)
+            broken = any(c["kind"] in BREAKS for c in claims)
             pack = json.loads(json.dumps(
                 package(self.task, "quarantine" if broken else "certify", claims)))
             result = replay(self.task, pack, self.settings.workers)
@@ -676,7 +716,7 @@ class Ward:
                           "claims")
                 claims = good
                 pack = json.loads(json.dumps(package(
-                    self.task, "quarantine" if any(c["kind"] == "violation" for c in good)
+                    self.task, "quarantine" if any(c["kind"] in BREAKS for c in good)
                     else "certify", good)))
                 result = replay(self.task, pack, self.settings.workers)
                 break
@@ -689,8 +729,12 @@ class Ward:
             "verdict": pack["verdict"],
             "evidence_replays": result.ok,
             # One entry per trojan found; a design can hold several.
-            "trojans_found": sum(c["kind"] == "violation" for c in pack["claims"]),
-            "locations": [f.lines for f in findings],
+            "trojans_found": sum(c["kind"] in BREAKS for c in pack["claims"]),
+            "locations": [c["location"] for c in pack["claims"] if c["kind"] in BREAKS],
+            "reference_breaks": [{"rule": c["rule"]["id"], "trigger": c["trigger"],
+                                  "expected": c["expected"], "observed": c["observed"],
+                                  "location": c["location"]}
+                                 for c in pack["claims"] if c["kind"] == "mismatch"],
             "structure": self.structure,
             "proofs": {p["rule"]["id"]: p["outcome"] for p in proofs},
             "rare_logic": leads,
