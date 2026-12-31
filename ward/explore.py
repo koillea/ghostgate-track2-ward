@@ -53,6 +53,9 @@ class Exploration:
     suspects: list[Suspect] = field(default_factory=list)
     # For each woken suspect, the cycles the solver changed from the run it built on.
     chosen: list[list[Cycle]] = field(default_factory=list)
+    # Each woken suspect's run, from reset to the cycle it woke, and the suspect's lines.
+    woke: list[tuple[list[Cycle], tuple[tuple[str, int, int], ...]]] = field(
+        default_factory=list)
 
 
 @functools.cache
@@ -170,6 +173,7 @@ def explore(task: Task, net: Netlist, ordinary: list[list[Cycle]], modules: set[
         say(f"explore: woke {suspect.cell.rpartition('/')[2]} ({suspect.why}) "
             f"at cycle {len(cycles) - 1}")
         result.runs.append(cycles)
+        result.woke.append((cycles, suspect.lines))
         result.chosen.append([row for i, row in enumerate(cycles)
                               if i >= len(source) or row != source[i]])
         # The rest of the run it was built on: a public test reads out its results.

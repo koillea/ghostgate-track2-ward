@@ -32,14 +32,14 @@ from pathlib import Path
 from typing import Any
 
 from ward.ciphers import BLOCK, STREAM, family
-from ward.design import Design
+from ward.design import Design, Register
 from ward.sim import Cycle, Simulator
 from ward.task import Task
 
 M32 = 0xFFFFFFFF
 KIND = "equivalence"
-REPEAT = 8  # back-to-back runs with the same inputs
-MIXED = 6  # back-to-back runs with different inputs
+REPEAT = 48  # back-to-back runs with the same inputs (bombs can wait many runs)
+MIXED = 16  # back-to-back runs with different inputs
 SINGLE = 4  # random runs from reset, besides calibration
 CALIBRATE = 3  # runs from reset used to find the packing
 WIDE = 48  # narrower constants are too common to be trigger values
@@ -563,8 +563,50 @@ def _check(task: Task, spec: Spec, sim: Simulator, cal: Calibration, runs: list[
     return cycles, None, 0, 0
 
 
+def woken_runs(task: Task, spec: Spec, cycles: list[Cycle]) -> list[Run]:
+    """The field values a solver-made run holds: at each start it writes, and at its end.
+    Where the solver woke a compare on a value computed from several input words (a
+    relation, not one constant), these values satisfy it."""
+    found = decode(task, spec, cycles)
+    # The registers as the woken compare saw them (a write in the last cycle lands after
+    # it), and as the run leaves them.
+    regs: dict[int, int] = {}
+    seen: dict[int, int] = {}
+    for cycle in cycles:
+        seen = dict(regs)
+        if cycle.get(task.reset, 0) == task.reset_active:
+            regs = {}
+        elif cycle.get(spec.we, 0):
+            regs[cycle.get(spec.addr, 0) >> spec.shift] = cycle.get(spec.wdata, 0) & M32
+    for state in (seen, regs):
+        found.append(Run({v: [state.get(f.low + k, 0) for k in range(f.count)]
+                          for v, f in spec.fields.items()}))
+    unique: list[Run] = []
+    for run in found:
+        if all(run.words != u.words for u in unique):
+            unique.append(Run(dict(run.words)))
+    return unique
+
+
+def _all_bad(task: Task, spec: Spec, sim: Simulator, cal: Calibration,
+             runs: list[Run]) -> list[tuple[int, int, int]]:
+    """Every run whose result differs from the reference: (index, expected, got)."""
+    cycles = schedule(task, spec, runs, cal.wait)
+    outputs = sim.run(cycles, 1).outputs
+    high = cal.pack["words"]
+    bad = []
+    for index, run in enumerate(runs):
+        want = evaluate(spec, inputs_of(spec, run, high), cal.pack)
+        got = observed(spec, outputs, run, high)
+        if want != got:
+            bad.append((index, want, got))
+    return bad
+
+
 def search(task: Task, design: Design, spec: Spec, sim: Simulator, cal: Calibration,
-           more: Callable[[], bool], say: Callable[[str], None]) -> tuple[list[Mismatch], int]:
+           more: Callable[[], bool], say: Callable[[str], None],
+           woke: list[tuple[list[Cycle], tuple[tuple[str, int, int], ...]]] | None = None
+           ) -> tuple[list[Mismatch], int]:
     rng = random.Random(SEED + 1)
     high = cal.pack["words"]
     found: list[Mismatch] = []
@@ -604,6 +646,31 @@ def search(task: Task, design: Design, spec: Spec, sim: Simulator, cal: Calibrat
             found.append(Mismatch([run], 0, want, got,
                                   f"one run from reset with {spec.fields[var].name} = "
                                   f"0x{constant.value:x}", where(task, constant)))
+    # Values the solver chose to wake a dormant compare (explore): a trigger computed from
+    # several input words is satisfied by these, though no single constant matches it.
+    for cycles, lines in woke or []:
+        for run in woken_runs(task, spec, cycles):
+            if not more():
+                break
+            _, bad, want, got = _check(task, spec, sim, cal, [run])
+            checked += 1
+            if bad is None:
+                continue
+            location: dict[str, list[int]] = {}
+            for file, first, last in lines:
+                location.setdefault(file, []).extend(range(first, last + 1))
+            if any(m.got == got and m.expected == want for m in found) or any(
+                    set(n) & set(location.get(f, [])) for m in found
+                    for f, n in m.location.items()):
+                continue  # the same trigger, already found
+            values = ", ".join(f"{spec.fields[v].name} = 0x{x:x}"
+                               for v, x in inputs_of(spec, run, high).items())
+            say(f"reference: the values that woke {lines[0][0]}:{lines[0][1]} give 0x{got:x}, "
+                f"the reference gives 0x{want:x}")
+            found.append(Mismatch([run], 0, want, got,
+                                  f"one run from reset with the values the solver found to "
+                                  f"wake a compare ({values})", location))
+            break
     # Back to back, without reset: a trigger that counts runs or carries state. Only when
     # the spec promises it; many blocks need a reset between runs, and that is no tamper.
     same = random_run(spec, rng)
@@ -613,21 +680,31 @@ def search(task: Task, design: Design, spec: Spec, sim: Simulator, cal: Calibrat
                  [random_run(spec, rng) for _ in range(MIXED)]):
         if not more():
             break
-        _, bad, want, got = _check(task, spec, sim, cal, runs)
+        bads = _all_bad(task, spec, sim, cal, runs)
         checked += len(runs)
-        if bad is None:
-            continue
-        alone = Run(dict(runs[bad].words))
-        if bad and _check(task, spec, sim, cal, [alone])[1] is not None:
-            continue  # the inputs alone do it; the constant search covers such triggers
-        witness = [Run(dict(r.words)) for r in runs[: bad + 1]]
-        say(f"reference: encryption {bad + 1} in a row gives 0x{got:x}, the reference gives "
-            f"0x{want:x}; the same inputs alone from reset are fine")
-        location = carried_state(task, design, spec, sim, cal, witness)
-        found.append(Mismatch(witness, bad, want, got,
-                              f"encryption number {bad + 1} back to back without reset",
-                              location))
-        break
+        # With the same inputs every run, one cause gives one wrong answer; a run with a
+        # different wrong answer has another cause (keep hunting past the first find).
+        firsts: dict[int, tuple[int, int]] = {}  # wrong answer -> (first run, expected)
+        for bad, want, got in bads:
+            if got in firsts or len(firsts) >= 3:
+                continue
+            alone = Run(dict(runs[bad].words))
+            if bad and _check(task, spec, sim, cal, [alone])[1] is not None:
+                continue  # the inputs alone do it; the constant search covers such triggers
+            firsts[got] = (bad, want)
+        seen = set(firsts)
+        groups = [{i for i, _, g in bads if g == got} for got in firsts]
+        places = run_causes(task, design, spec, cal, runs, groups)
+        for (got, (bad, want)), place in zip(firsts.items(), places, strict=True):
+            witness = [Run(dict(r.words)) for r in runs[: bad + 1]]
+            say(f"reference: encryption {bad + 1} in a row gives 0x{got:x}, the reference "
+                f"gives 0x{want:x}; the same inputs alone from reset are fine")
+            location = place or carried_state(task, design, spec, sim, cal, witness)
+            found.append(Mismatch(witness, bad, want, got,
+                                  f"encryption number {bad + 1} back to back without reset",
+                                  location))
+        if seen:
+            break
     return found, checked
 
 
@@ -680,6 +757,70 @@ def carried_state(task: Task, design: Design, spec: Spec, sim: Simulator, cal: C
                         if first <= i <= last and re.search(rf"\b{reg.name}\b", t)]
                 lines.setdefault(name, []).extend(hits or [int(at.split(".")[0])])
     return {f: sorted(set(n))[:16] for f, n in lines.items()}
+
+
+SMALL = 64  # registers wider than this hold data, not a trigger's count
+
+
+def _source_lines(task: Task, reg: Register) -> dict[str, list[int]]:
+    """Lines of the register's own module that name it."""
+    file, _, at = reg.source.split("|")[0].rpartition(":")
+    name = next((n for n in task.rtl if file.endswith(Path(n).name)), None)
+    if not name:
+        return {}
+    rows = dict(zip(task.rtl, task.rtl_paths(), strict=False))[name].read_text().splitlines()
+    first = next((i for i, t in enumerate(rows, 1)
+                  if re.match(rf"\s*module\s+{reg.module}\b", t)), 1)
+    last = next((i for i, t in enumerate(rows, 1)
+                 if i > first and re.match(r"\s*endmodule\b", t)), len(rows))
+    hits = [i for i, t in enumerate(rows, 1)
+            if first <= i <= last and re.search(rf"\b{reg.name}\b", t)]
+    return {name: hits or [int(at.split(".")[0])]}
+
+
+def run_causes(task: Task, design: Design, spec: Spec, cal: Calibration, runs: list[Run],
+               causes: list[set[int]]) -> list[dict[str, list[int]]]:
+    """For each cause (the runs that give one wrong answer), the small registers of any
+    module whose value at the start of those runs is one value, seen at the start of no
+    other run: the state a run-counting trigger compares against."""
+    paths = dict(design.places)
+    regs = [r for r in design.registers if r.width <= SMALL and re.fullmatch(r"\w+", r.name)
+            and len(paths.get(r.module, ())) == 1]
+    if not regs or not causes:
+        return [{} for _ in causes]
+    watch = "{" + ", ".join(f"{paths[r.module][0]}.{r.name}" for r in regs) + "}"
+    try:
+        with Simulator(task, design, watch=watch, show=(spec.rdata,)) as probe:
+            copies = [Run(dict(r.words)) for r in runs]
+            cycles = schedule(task, spec, copies, cal.wait)
+            outputs = probe.run(cycles).outputs
+    except Exception:  # noqa: BLE001 - localization only refines; the finding stands
+        return [{} for _ in causes]
+    states = [outputs[r.start].get("ward_probe", 0) for r in copies]
+    def value(state: int, k: int) -> int:
+        offset = sum(r.width for r in regs[k + 1:])
+        return state >> offset & ((1 << regs[k].width) - 1)
+    picked: list[set[int]] = []
+    wrong = set().union(*causes)
+    for bad in causes:
+        mine = set()
+        for k in range(len(regs)):
+            seen = {value(states[i], k) for i in bad}
+            # A run where another cause fired may hold this one's state too.
+            rest = {value(states[i], k) for i in range(len(runs)) if i not in wrong}
+            if len(seen) == 1 and not seen & rest:
+                mine.add(k)
+        picked.append(mine)
+    found = []
+    for index, mine in enumerate(picked):
+        others = set().union(*(p for j, p in enumerate(picked) if j != index))
+        keep = (mine - others) or mine
+        lines: dict[str, list[int]] = {}
+        for k in keep:
+            for file, hit in _source_lines(task, regs[k]).items():
+                lines.setdefault(file, []).extend(hit)
+        found.append({f: sorted(set(n))[:16] for f, n in lines.items()})
+    return found
 
 
 def claim(spec: Spec, task: Task, cal: Calibration, found: Mismatch) -> dict[str, Any]:

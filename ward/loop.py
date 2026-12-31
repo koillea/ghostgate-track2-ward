@@ -116,6 +116,7 @@ class Ward:
         self.verbatim: set[str] = set()  # rules whose break must show the secret itself
         self.mismatches: list[dict[str, Any]] = []  # results that differ from the reference
         self.chosen: list[list[Cycle]] = []
+        self.woke: list[tuple[list[Cycle], tuple[tuple[str, int, int], ...]]] = []
         self.derived: list[Rule] = []  # rules made from stated ones (narrowed, word by word)
         self.cover: dict[str, str] = {}  # how far each kind of check went
         self.original: Task = self.task
@@ -274,6 +275,7 @@ class Ward:
         # Shown first in the report: woken suspects that change what the design does.
         self.suspects.sort(key=lambda s: not s["has_effect"])
         self.chosen = found.chosen
+        self.woke = found.woke
         return found.runs
 
     def _soak(self, design: Design, rules: list[Rule], public: list[list[Cycle]],
@@ -464,7 +466,7 @@ class Ward:
                 with Simulator(self.task, design, show=(spec.rdata,)) as sim:
                     cal = calibrate(self.task, spec, sim, self.say)
                     found, runs = search(self.task, design, spec, sim, cal,
-                                         lambda: self.left() > 30, self.say)
+                                         lambda: self.left() > 30, self.say, self.woke)
             except SpecError as exc:
                 self.note(f"{rule_id}: no reference check ({exc})")
                 continue

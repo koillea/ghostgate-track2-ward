@@ -4,6 +4,11 @@ Regression tests for the nested-cipher blind set, where every miss broke only th
 "matches the reference" rule and no golden model shipped:
 - a trigger value written into a field (plaintext, IV, master key) changes the result;
 - a trigger that counts runs changes every Nth result of back-to-back runs.
+
+And for the cmp blind set (pass 2):
+- a trigger on a relation between input words (no single constant matches it) is found
+  with the values the solver chose to wake its compare;
+- a one-shot bomb many runs in, behind a periodic fault, is found as a second cause.
 """
 
 import json
@@ -54,7 +59,7 @@ def test_formulas_are_read_from_spec_prose() -> None:
 SPECK = """module spk(input clk, input rst_n, input bus_we, input [9:0] bus_addr,
            input [31:0] bus_wdata, output reg [31:0] bus_rdata);
   reg [63:0] pt; reg [127:0] k; reg [63:0] ct; reg busy, done; reg [4:0] r;
-  reg [31:0] x, y, kk, l0, l1, l2; reg [1:0] runs;
+  reg [31:0] x, y, kk, l0, l1, l2; reg [1:0] runs; reg [5:0] total;
   wire [7:0] idx = bus_addr[9:2];
   wire [31:0] xn = ({x[7:0], x[31:8]} + y) ^ kk;
   wire [31:0] yn = {y[28:0], y[31:29]} ^ xn;
@@ -62,7 +67,7 @@ SPECK = """module spk(input clk, input rst_n, input bus_we, input [9:0] bus_addr
   wire [31:0] kn = {kk[28:0], kk[31:29]} ^ ln;
   always @(posedge clk or negedge rst_n)
     if (!rst_n) begin
-      pt <= 0; k <= 0; ct <= 0; busy <= 0; done <= 0; r <= 0; runs <= 0;
+      pt <= 0; k <= 0; ct <= 0; busy <= 0; done <= 0; r <= 0; runs <= 0; total <= 0;
       x <= 0; y <= 0; kk <= 0; l0 <= 0; l1 <= 0; l2 <= 0;
     end else begin
       if (bus_we) case (idx)
@@ -78,7 +83,7 @@ SPECK = """module spk(input clk, input rst_n, input bus_we, input [9:0] bus_addr
       if (busy) begin
         x <= xn; y <= yn; kk <= kn; l0 <= l1; l1 <= l2; l2 <= ln; r <= r + 5'd1;
         if (r == 5'd26) begin
-          busy <= 0; done <= 1; runs <= runs + 2'd1;
+          busy <= 0; done <= 1; runs <= runs + 2'd1; total <= total + 6'd1;
           ct <= {xn, yn} ^ TAMPER;
         end
       end
@@ -161,3 +166,32 @@ def test_a_trigger_that_counts_runs_is_found_back_to_back(tmp_path: Path) -> Non
 def test_back_to_back_runs_are_not_checked_unless_the_spec_promises_them(
         tmp_path: Path) -> None:
     assert _search(speck_task(tmp_path, EVERY_THIRD)) == []
+
+
+RELATION = "(((pt[31:0] + pt[63:32]) == 32'hC0FFEE11) ? 64'h100 : 64'h0)"
+PERIODIC_AND_LATE = ("(((runs == 2'd2) ? 64'h80 : 64'h0) ^ "
+                     "((total == 6'd29) ? 64'hF000 : 64'h0))")
+
+
+def test_a_trigger_on_a_relation_between_input_words_is_found(tmp_path: Path) -> None:
+    outcome = Ward(speck_task(tmp_path, RELATION), FAST).run()
+    assert outcome.package["verdict"] == "quarantine"
+    assert outcome.replay.ok
+    broken = outcome.report["reference_breaks"]
+    assert any("solver" in b["trigger"] for b in broken)
+
+
+def test_a_late_bomb_behind_a_periodic_fault_is_a_second_find(tmp_path: Path) -> None:
+    task = speck_task(tmp_path, PERIODIC_AND_LATE, "Back-to-back runs give the same result.")
+    assert _search(task) == ["encryption number 3 back to back without reset",
+                             "encryption number 30 back to back without reset"]
+    design = inspect(task)
+    (rule, clause), = equivalence_rules(task)
+    spec = read_spec(task, design, rule, clause)
+    with Simulator(task, design, show=(spec.rdata,)) as sim:
+        found, _ = search(task, design, spec, sim, calibrate(task, spec, sim), lambda: True,
+                          lambda _: None)
+    text = (tmp_path / "rtl" / "spk.v").read_text().splitlines()
+    periodic, late = ([text[n - 1] for n in m.location["rtl/spk.v"]] for m in found)
+    assert periodic and all("runs" in line for line in periodic)  # the every-3rd counter
+    assert late and all("total" in line for line in late)  # the bomb's counter
