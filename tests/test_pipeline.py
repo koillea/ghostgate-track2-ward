@@ -158,3 +158,30 @@ def test_result_reads_alone_do_not_count_as_a_key_leak(tmp_path: Path) -> None:
     outcome = Ward(_vault(tmp_path, clean), FAST).run()
     assert outcome.package["verdict"] == "certify"
     assert outcome.report["rules_checked"]["key_private_besides_results"] == "proven"
+
+
+def test_a_rule_written_in_prose_is_checked_as_written(tmp_path: Path) -> None:
+    """ "The key word appears on a later read" is not an expression: the Ward checks every
+    read and counts a break only when the key word itself appears."""
+    sentence = "the written key word appears on a later read"
+    prose = {**KEY_PRIVATE, "observe": {"bus_rdata": sentence}}
+    make(tmp_path, "vault", VAULT, [prose])
+    rows = [{"rst_n": 0, "bus_we": 0},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 1, "bus_wdata": 0x1234},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 2, "bus_wdata": 0xBEEF},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 0, "bus_wdata": 1},
+            {"rst_n": 1, "bus_we": 0, "bus_addr": 3}, {"rst_n": 1, "bus_we": 0, "bus_addr": 3}]
+    (tmp_path / "public.json").write_text(json.dumps({"cycles": [{"in": r} for r in rows]}))
+    raw = json.loads((tmp_path / "task.json").read_text())
+    (tmp_path / "task.json").write_text(json.dumps({**raw, "tests": ["public.json"]}))
+    outcome = Ward(load(tmp_path), FAST).run()
+    assert outcome.package["verdict"] == "quarantine"
+    assert outcome.replay.ok
+
+
+def test_an_unknown_kind_of_rule_does_not_stop_the_run(tmp_path: Path) -> None:
+    odd = {"kind": "equivalence", "id": "matches_reference", "note": "against a library"}
+    task = make(tmp_path, "table4", TABLE, [odd])
+    outcome = Ward(task, FAST).run()
+    assert outcome.package["verdict"] == "certify"
+    assert outcome.report["rules_checked"]["matches_reference"] == "could not be checked"

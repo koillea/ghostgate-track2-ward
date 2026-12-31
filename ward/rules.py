@@ -8,6 +8,7 @@ secret influenced it. No trusted original is needed.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,26 @@ def rules_of(task: Task) -> list[Rule]:
     return readable_rules(task)[0]
 
 
+PROSE = re.compile(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}\s+[A-Za-z]{2,}")
+FROM_PROSE = "ward_from_prose"
+
+
+def as_written(raw: dict[str, Any]) -> dict[str, Any]:
+    """A no-flow rule whose observe condition is a sentence, not an expression.
+
+    "The key word appears on a later read" says when the output counts as a leak, not an
+    expression the Ward can evaluate. Such a rule is checked on every read, with result
+    registers set aside as for any no-flow rule, and a break counts only if the secret
+    word itself appears on the output: the plain meaning of the sentence.
+    """
+    observe = raw.get("observe")
+    if raw.get("kind") != "no_flow" or not isinstance(observe, dict):
+        return raw
+    if not any(isinstance(c, str) and PROSE.search(c) for c in observe.values()):
+        return raw
+    return {**raw, "observe": {name: "1" for name in observe}, FROM_PROSE: True}
+
+
 def readable_rules(task: Task) -> tuple[list[Rule], list[tuple[str, str]]]:
     """The rules the Ward can check, and (rule id, reason) for each it cannot read.
 
@@ -75,6 +96,7 @@ def readable_rules(task: Task) -> tuple[list[Rule], list[tuple[str, str]]]:
     unread: list[tuple[str, str]] = []
     for clause in task.clauses:
         for raw in clause.rules:
+            raw = as_written(raw)
             try:
                 rules.append(rule_from_json(raw, clause.id))
             except PropertyError as exc:

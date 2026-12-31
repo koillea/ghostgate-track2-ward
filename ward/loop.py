@@ -27,7 +27,7 @@ from ward.localize import causes, held_causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
-from ward.rules import NoFlow, Rule, bind, readable_rules, rule_from_json
+from ward.rules import FROM_PROSE, NoFlow, Rule, as_written, bind, readable_rules, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.stimulus import Player
 from ward.strength import Strength, score
@@ -106,6 +106,7 @@ class Ward:
         self.suspects: list[dict[str, Any]] = []
         self.checked: dict[str, str] = {}  # stated rule: how far it was checked
         self.structure: dict[str, Any] = {}
+        self.verbatim: set[str] = set()  # rules whose break must show the secret itself
 
     def left(self) -> float:
         """Seconds left for searching; the reserve for packing evidence is not counted."""
@@ -155,6 +156,11 @@ class Ward:
                      f"{self.structure['side_by_side_copies'][:6]}")
 
         rules, unread = readable_rules(task)
+        self.verbatim = {str(raw["id"]) for c in task.clauses for raw in map(as_written, c.rules)
+                         if raw.get(FROM_PROSE)}
+        for rule_id in sorted(self.verbatim):
+            self.note(f"{rule_id}: its condition is a sentence; checked on every read, and a "
+                      "break counts only if the secret word itself appears")
         for rule_id, reason in unread:
             self.note(f"{rule_id}: cannot be read, so not checked ({reason})")
             self.checked[rule_id] = "could not be checked"
@@ -363,7 +369,21 @@ class Ward:
                     self.checked[rule.id] = "could not be checked"
                     continue
                 results.append(self._decide(net, rule, sim, ordinary))
-        return results
+        return self._as_written(design, results)
+
+    def _as_written(self, design: Design, results: list[Study]) -> list[Study]:
+        """Breaks of rules written in prose count only if the secret itself appears."""
+        kept = []
+        for study in results:
+            rule_id = study.finding.rule.id.removesuffix(NARROWED) if study.finding else ""
+            if rule_id in self.verbatim and study.finding and not self._verbatim(
+                    design, study.finding):
+                self.note(f"{study.finding.rule.id}: an output depends on the secret but does "
+                          "not show it; not a break of the rule as written")
+                self.checked[study.finding.rule.id] = "could not be checked"
+                continue
+            kept.append(study)
+        return kept
 
     def _verbatim(self, design: Design, found: Finding) -> bool:
         """Whether a narrowed rule's break shows a secret word itself on an observed output,
@@ -541,6 +561,10 @@ class Ward:
                     if study.finding is None:
                         break
                     finding = study.finding
+                    if (rule_id.removesuffix(NARROWED) in self.verbatim
+                            or rule_id.endswith(NARROWED)) and not self._verbatim(design,
+                                                                                  finding):
+                        break  # depends on the secret without showing it
                     finding.held = held_causes(without, rule, finding.cycles, ordinary,
                                                self.settings.workers)
                     finding.lines = locate(without, sorted({c for c, _ in finding.held}))
