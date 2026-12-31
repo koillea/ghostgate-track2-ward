@@ -671,8 +671,13 @@ def carried_state(task: Task, design: Design, spec: Spec, sim: Simulator, cal: C
             name = next((n for n in task.rtl if file.endswith(Path(n).name)), None)
             if name:
                 text = dict(zip(task.rtl, task.rtl_paths(), strict=False))[name].read_text()
-                hits = [i for i, t in enumerate(text.splitlines(), 1)
-                        if re.search(rf"\b{reg.name}\b", t)]
+                rows = text.splitlines()
+                first = next((i for i, t in enumerate(rows, 1)
+                              if re.match(rf"\s*module\s+{task.top}\b", t)), 1)
+                last = next((i for i, t in enumerate(rows, 1)
+                             if i > first and re.match(r"\s*endmodule\b", t)), len(rows))
+                hits = [i for i, t in enumerate(rows, 1)
+                        if first <= i <= last and re.search(rf"\b{reg.name}\b", t)]
                 lines.setdefault(name, []).extend(hits or [int(at.split(".")[0])])
     return {f: sorted(set(n))[:16] for f, n in lines.items()}
 

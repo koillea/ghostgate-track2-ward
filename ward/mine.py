@@ -14,9 +14,11 @@ never a reason to quarantine.
 from __future__ import annotations
 
 import itertools
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from ward import budget
 from ward.design import Design, Scope
 from ward.props import Property
 from ward.sim import Cycle, Simulator
@@ -24,6 +26,9 @@ from ward.task import Task
 
 SUPPORT = 12  # times a condition must have been seen
 PER_TARGET = 6
+PAIRS = 150  # more signals than this, and conditions are not paired
+SAME_WIDTH = 64
+GENERATED = re.compile(r"(^|\b)_\d+_($|\b)|\$")  # names a synthesis tool made up
 MODULES = 6
 
 
@@ -89,9 +94,11 @@ def _guards(literals: dict[str, int], allowed: int, everything: int) -> list[tup
     valid: list[tuple[frozenset[str], int]] = []
     names = list(literals)
     for size in (1, 2, 3):
-        # Three-way combinations grow fast; keep them to designs where that is cheap.
-        if size == 3 and len(names) > 40:
+        # Combinations grow fast; keep them to designs where that is cheap. A gate
+        # netlist has thousands of signals, and there only single conditions are tried.
+        if (size == 3 and len(names) > 40) or (size == 2 and len(names) > PAIRS):
             break
+        budget.check()
         for combo in itertools.combinations(names, size):
             if any(g <= set(combo) for g, _ in valid):
                 continue
@@ -123,7 +130,8 @@ def mine(task: Task, design: Design, runs: list[list[Cycle]]) -> list[tuple[Prop
 def _guess(task: Task, design: Design, scope: Scope,
            samples: Samples) -> list[tuple[Property, int]]:
     assets = {a: c.id for c in reversed(task.clauses) for a in c.assets}
-    now = _literals(scope, samples, task.clock)
+    now = {t: w for t, w in _literals(scope, samples, task.clock).items()
+           if not GENERATED.search(t)}
     before = {text: where << 1 for text, where in now.items()}
     size = len(samples.follows)
     follows = _mask(iter(samples.follows))
@@ -133,7 +141,8 @@ def _guess(task: Task, design: Design, scope: Scope,
         awake = f"!({task.in_reset()}) && "
         follows &= _mask(v != task.reset_active for v in samples.values[task.reset])
     found: list[tuple[Property, int]] = []
-    targets = sorted((scope.registers | scope.outputs) & set(scope.widths))
+    targets = sorted(n for n in (scope.registers | scope.outputs) & set(scope.widths)
+                     if not GENERATED.search(n))
     for target in targets:
         # Everything is tied to a clause: the target's own, or that of a nearby asset.
         clause = assets.get(target) or next(
@@ -142,7 +151,8 @@ def _guess(task: Task, design: Design, scope: Scope,
             continue
         width, column = scope.widths[target], samples.values[target]
         same_width = [n for n, w in scope.widths.items()
-                      if w == width and n not in (target, task.clock)]
+                      if w == width and n not in (target, task.clock)
+                      and not GENERATED.search(n)][:SAME_WIDTH]
         zero = f"{width}'d0"
         clocked = target in scope.registers
         options: list[tuple[str, int]] = [(f"{target} == {zero}", _mask(v == 0 for v in column))]

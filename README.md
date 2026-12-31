@@ -69,6 +69,34 @@ and the rule is checked again (up to three more times). Each trojan gets its own
 location; `trojans_found` counts them. The report's `structure` lists nesting depth, modules used
 more than once, and copies side by side (as in duplicated, fault-checked cipher rounds).
 
+## Trojan classes it looks for
+
+| Trigger | How it is reached |
+| --- | --- |
+| Always on | Every rule on the public tests and random runs |
+| Rare value or combination | The same writes between passes; explore wakes conditions that never change in ordinary runs; the solver searches each rule; wide constants are written into each field (reference check) |
+| Knock (sequence of writes or reads) | Solver search from reset and from states ordinary runs reach; each constant the design compares against, alone and in runs of 2 or 3, written between two passes of the public test (a trigger if two other values change nothing); in a netlist, the values the solver wrote to wake a dormant gate; pairs of bus reads (address ports up to 5 bits) |
+| Operation counter | The public test repeated without reset (up to 2 million cycles); back-to-back runs against the reference |
+| Timer (cycle counter) | Long runs of up to 8 million cycles with every unsettled rule watching and every address read |
+
+| Payload | What catches it |
+| --- | --- |
+| Key or data leak | No-flow rules on two copies; result reads checked for the key word itself |
+| Corrupted output | A golden model, the reference ciphers, or a repeated public test |
+| Denial of service | Repeated public tests (finished and results must keep matching), the pass on new data after inserted writes, the reference check |
+| Function change | Stated properties, a golden model, the reference ciphers |
+
+The pass after the inserted writes runs twice: on the test's own data (compared with its
+expected answers) and on new data (compared with the same data after two other values were
+written). The second catches payloads that only freeze or repeat a result.
+
+Gate netlists (Yosys `write_verilog` output) are read like RTL; locations then point at gate lines.
+Each run writes `assertions.sv`: every rule as a concurrent SVA assertion in a checker module
+bound to its module (`bind host ward_sva_host ...`), and each secret rule as the two-copy wrapper
+the Ward checks, with its assertion inside. The report's `coverage` says, per class, how far
+each check went. A long witness is folded: `{"repeat": n, "cycles": [...]}` in a stimulus means
+those cycles n times over.
+
 ## Reference ciphers (no golden model needed)
 
 When the spec states its function as a formula over standard ciphers, such as
@@ -161,10 +189,17 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/budget.py` | The run's time and token budget, and the watchdog |
 | `ward/library.py`, `ward/library_data/` | Offline trojan catalog, planted benchmarks, score estimate |
 | `ward/ciphers.py`, `ward/reference.py` | Reference cipher models, and checking results against a spec's formula |
+| `ward/drift.py` | Public tests repeated without reset, and with values written between passes |
+| `ward/sva.py` | The rules as SystemVerilog assertions (`assertions.sv`) |
 
 ## Known limits
 
-- Without a checkable rule there is no quarantine, only a report of unusual behavior.
+- Without a checkable rule there is no quarantine, only a report of unusual behavior. The
+  exceptions are a public test whose answers change when repeated or after writing a value the
+  design compares against; those count as breaks of the tests' stated behavior.
+- A trigger on a value the design computes (not a constant in its source), combined with a
+  payload that only corrupts output, needs a golden model or a reference cipher.
+- In a gate netlist, locations are gate lines and can be broad.
 - The reference check knows four ciphers (no AES or SHA-256 models yet), reads only bus-mapped
   blocks with a start bit and a done flag, and finds trigger values only where the design compares
   against a wide constant it states in the source; a computed trigger value would need the solver.

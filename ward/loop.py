@@ -13,10 +13,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ward import formal
+from ward import drift, formal
 from ward.budget import Budget, OutOfTime, Spend, install
 from ward.decide import DEPTH, prove, settle
-from ward.design import Design
+from ward.design import Design, inspect
 from ward.evidence import BREAKS, Replay, package, proof_claim, replay, violation_claim
 from ward.explore import explore
 from ward.flow import compile_rules, flow_model, property_model, secret_model
@@ -47,6 +47,10 @@ REPLAYS = 3  # rounds of packing and replaying before only replayed claims are k
 REPLAY_DEPTH = 40  # deepest bounded check put in the evidence
 PROOF_S = 20.0  # rough replay seconds of one proof, for one worker
 VIOLATIONS_S = 30.0  # kept free for replaying the findings
+SOAK_FIRST = 200_000  # cycles of the first long run, which also times the simulator
+SOAK_MAX = 8_000_000  # cycles at most in one long run
+SOAK_S = 300.0  # seconds at most for all long runs
+SOAK_SHARE = 0.15  # of the time left
 SURPRISE = 500  # samples behind a guess before breaking it counts as unusual
 
 
@@ -70,6 +74,7 @@ class Finding:
     cycle: int
     lines: dict[str, list[int]]
     held: list[tuple[str, int]] = field(default_factory=list)  # its causes, held off
+    compact: list[Any] | None = None  # the witness with its repeated part folded, if long
 
 
 @dataclass
@@ -110,6 +115,11 @@ class Ward:
         self.structure: dict[str, Any] = {}
         self.verbatim: set[str] = set()  # rules whose break must show the secret itself
         self.mismatches: list[dict[str, Any]] = []  # results that differ from the reference
+        self.chosen: list[list[Cycle]] = []
+        self.derived: list[Rule] = []  # rules made from stated ones (narrowed, word by word)
+        self.cover: dict[str, str] = {}  # how far each kind of check went
+        self.original: Task = self.task
+        self._original_design: Design | None = None
 
     def left(self) -> float:
         """Seconds left for searching; the reserve for packing evidence is not counted."""
@@ -131,6 +141,7 @@ class Ward:
     def run(self) -> Outcome:
         install(self.budget)
         try:
+            self.original = self.task  # the design alone, for locations and probes
             self.task = with_golden(self.task)
             with tempfile.TemporaryDirectory(prefix="ward-") as tmp:
                 return self._run(Path(tmp).resolve())
@@ -184,6 +195,10 @@ class Ward:
         usual = {id(r) for r in ordinary}
         ordinary = [r for r in settled if id(r) in usual]
         self.mismatches = self._optional("reference", lambda: self._reference(design), [])
+        findings += self._optional(
+            "long runs", lambda: self._soak(design, rules, public, work), [])
+        self.mismatches += self._optional("repeats", lambda: self._repeats(design, explored),
+                                          [])
         self._provisional(findings, "stated rules checked; evidence not replayed yet")
         try:
             return self._finish(design, rules, trusted, public, ordinary, findings, proofs,
@@ -251,12 +266,189 @@ class Ward:
                           "lines": [list(x) for x in s.lines], "woken": s.cell in found.fired,
                           "has_effect": s.cell in found.effects}
                          for s in found.suspects[:20]]
+        self.cover["explore"] = (f"{len(found.suspects)} suspect conditions ranked, "
+                                 f"{len(found.fired)} woken")
         self.say(f"explore: {len(found.suspects)} suspects, woke {len(found.fired)}, "
                  f"{len(found.effects)} of them change the design's state, "
                  f"{len(found.runs)} new runs")
         # Shown first in the report: woken suspects that change what the design does.
         self.suspects.sort(key=lambda s: not s["has_effect"])
+        self.chosen = found.chosen
         return found.runs
+
+    def _soak(self, design: Design, rules: list[Rule], public: list[list[Cycle]],
+              work: Path) -> list[Finding]:
+        """Very long runs, for triggers that count cycles or operations.
+
+        A solver cannot reach a counter that fires after a million cycles, but a simulator
+        can run that far in seconds. The public test's steps, without reset, are repeated
+        for as long as the time allows, with every rule not yet settled watching. The
+        witness folds the repeated part, so the package stays small.
+        """
+        settled = {"proven", "broken", "could not be checked"}
+        left = [r for r in [*rules, *self.derived] if r.id in self.checked
+                and self.checked.get(r.id) not in settled
+                and not str(self.checked.get(r.id, "")).startswith("narrowed")]
+        loop = [c for c in (public[0] if public else []) if c.get(self.task.reset, 0)
+                != self.task.reset_active] if self.task.reset else (public[0] if public else [])
+        if not left:
+            self.cover["long runs"] = "not needed: every rule was proven or already broken"
+        if not left or not loop or not public:
+            return []
+        loop = loop + self._sweep(design)
+        start = public[0]
+        found: list[Finding] = []
+        seconds = min(self.left() * SOAK_SHARE, SOAK_S)
+        for rule in left:
+            if self.left() < 60 or seconds <= 0:
+                self.budget.cut("long runs")
+                break
+            began = time.monotonic()
+            bound = bind(self.task, design, rule, work / f"soak_{rule.id}")
+            task, paired, prop = bound
+            prefix = self._with_secrets([rule], design, [start])[0]
+            body = self._with_secrets([rule], design, [loop])[0]
+            with Simulator(task, paired, [prop], show=(), twins=task.two_copies) as sim:
+                times = SOAK_FIRST // len(body)
+                cycles = prefix + body * times
+                tick = time.monotonic()
+                hits = sim.run(cycles).violations.get(rule.id)
+                rate = len(cycles) / max(0.1, time.monotonic() - tick)
+                if not hits:
+                    budget_cycles = int(min(SOAK_MAX, rate * max(0.0, seconds / max(1, len(left))
+                                                               - (time.monotonic() - began))))
+                    if budget_cycles > len(cycles):
+                        times = budget_cycles // len(body)
+                        cycles = prefix + body * times
+                        hits = sim.run(cycles).violations.get(rule.id)
+                self.cover["long runs"] = f"up to {len(cycles):,} cycles in a row, rules watching"
+                self.say(f"{rule.id}: {len(cycles):,} cycles in a row, "
+                         f"{'broken at cycle ' + format(hits[0], ',') if hits else 'held'}")
+                if not hits:
+                    self.checked[rule.id] = (f"{self.checked.get(rule.id, 'checked')}; held for "
+                                             f"{len(cycles):,} cycles in a row")
+                    seconds -= time.monotonic() - began
+                    continue
+            at = hits[0]
+            whole, part = divmod(at + 1 - len(prefix), len(body))
+            compact: list[Any] = [*prefix, {"repeat": whole, "cycles": body}, *body[:part]]
+            witness = prefix + body * whole + body[:part]
+            finding = Finding(rule, witness, at, {}, compact=compact)
+            finding.lines = self._carried(design, task, witness, at, len(body)) or \
+                self._assets(design, rule)
+            self.checked[rule.id] = "broken"
+            found.append(finding)
+            seconds -= time.monotonic() - began
+        return found
+
+    def _repeats(self, design: Design, explored: list[list[Cycle]]) -> list[dict[str, Any]]:
+        """The public tests repeated without reset (ward/drift.py), located like a long run."""
+        if self.left() < 60:
+            self.budget.cut("repeated public tests")
+            return []
+        claims = drift.search(self.task, design, drift.MAX_CYCLES, self.say, self.cover)
+        woken = [{"file": f, "lines": [a]} for s in self.suspects if s["woken"]
+                 for f, a, _ in s["lines"]]
+        values = drift.written(self.task, design, self.chosen)
+        self.say(f"repeats: {len(values)} runs from explore give values to write between passes")
+        perturbed = drift.perturb(self.task, design, self.say, lambda: self.left() > 60,
+                                  values, woken)
+        self.cover["values"] = ("each constant the design compares against written between two "
+                                "passes of the public test")
+        for claim in claims:
+            case = next(c for c in load_tests(self.task) if c.name == claim["test"])
+            form = drift.shape(self.task, case)
+            cycles = drift.stimulus(form, claim["passes"], claim["step"])
+            claim["location"] = (self._carried(design, self.task, cycles, len(cycles) - 1,
+                                               len(form.body))
+                                 or _top_lines(self.original, claim["output"]))
+        return claims + perturbed
+
+    def _coverage(self) -> dict[str, str]:
+        """What was done for each kind of trojan: trigger classes, then payload classes."""
+        c = self.cover
+        rules = self.checked
+        secrets = {str(raw.get("id")) for cl in self.task.clauses for raw in cl.rules
+                   if raw.get("kind") == "no_flow"}
+        flows = [r for r in rules
+                 if r.removesuffix(NARROWED).removesuffix(WORDS) in secrets]
+        none = "not checked"
+        golden = "a golden model" if self.task.golden else ""
+        oracle = " and ".join(x for x in (golden, c.get("reference", "")) if x) or ""
+        return {
+            "trigger: always on": "every rule on the public tests and random runs",
+            "trigger: rare value or combination": "; ".join(x for x in (
+                c.get("explore", ""), "solver search for each rule",
+                "wide constants written into each field" if c.get("reference") else "")
+                if x),
+            "trigger: knock (sequence of writes or reads)": "solver search from reset and from "
+            "states reached by ordinary runs; " + c.get("explore", "no exploration"),
+            "trigger: operation counter": c.get("repeats", none) + (
+                "; back-to-back reference runs" if c.get("reference") else ""),
+            "trigger: timer (cycle counter)": c.get("long runs", none) + "; " +
+            c.get("repeats", ""),
+            "payload: key or data leak": ", ".join(f"{r}: {rules[r]}" for r in flows) or none,
+            "payload: corrupted output": (f"compared with {oracle}" if oracle else
+                                          "no golden model or reference: only through stated "
+                                          "rules and repeated public tests"),
+            "payload: denial of service": "repeated public tests (finish and results must keep "
+            "matching)" + (f"; {oracle}" if oracle else ""),
+            "payload: function change": "stated properties" + (f"; {oracle}" if oracle else ""),
+            "level": "gate netlist" if self._netlist() else "RTL",
+        }
+
+    def _netlist(self) -> bool:
+        text = "\n".join(p.read_text(errors="replace")[:200_000] for p in self.task.rtl_paths())
+        return len(re.findall(r"\b_\d+_\b", text)) > 200
+
+    def _sweep(self, design: Design) -> list[Cycle]:
+        """One read of every address, so a payload at an address the tests never read
+        is seen when its trigger fires."""
+        selectors = [n for n in design.inputs if "addr" in n.lower() and design.inputs[n] <= 10]
+        if len(selectors) != 1:
+            return []
+        awake = {self.task.reset: 1 - self.task.reset_active} if self.task.reset else {}
+        return [{**awake, selectors[0]: a} for a in range(1 << design.inputs[selectors[0]])]
+
+    def _carried(self, design: Design, task: Task, cycles: list[Cycle], at: int,
+                 period: int) -> dict[str, list[int]]:
+        """Registers of the top module that differ between the moment a long run breaks a
+        rule and the same step of the loop one round earlier: the inputs were the same,
+        so what differs is state that counts (a timer, an operation counter, its flag)."""
+        alone = self.original
+        if self._original_design is None:
+            self._original_design = design if alone is self.task else inspect(alone)
+        design = self._original_design
+        regs = [r for r in design.registers
+                if r.module == alone.top and re.fullmatch(r"\w+", r.name)]
+        if not regs or at < period:
+            return {}
+        plain = [{k: v for k, v in c.items() if not k.endswith("_ward_b")} for c in cycles]
+        watch = "{" + ", ".join(f"dut.{r.name}" for r in regs) + "}"
+        try:
+            with Simulator(alone, design, [], watch=watch, show=()) as sim:
+                trace = sim.run(plain[: at + 1]).outputs
+        except ToolError as exc:
+            self.note(f"locating counted state: {str(exc)[-160:]}")
+            return {}
+        differ = trace[at].get("ward_probe", 0) ^ trace[at - period].get("ward_probe", 0)
+        lines: dict[str, list[int]] = {}
+        offset = sum(r.width for r in regs)
+        sources = dict(zip(alone.rtl, alone.rtl_paths(), strict=False))
+        for reg in regs:
+            offset -= reg.width
+            if not differ >> offset & ((1 << reg.width) - 1):
+                continue
+            file = next((n for n in alone.rtl
+                         if reg.source.split("|")[0].rpartition(":")[0].endswith(Path(n).name)),
+                        None)
+            if file:
+                text = sources[file].read_text(errors="replace").splitlines()
+                first, last = module_span(text, alone.top)
+                lines.setdefault(file, []).extend(
+                    i for i, t in enumerate(text, 1)
+                    if first <= i <= last and re.search(rf"\b{reg.name}\b", t))
+        return {f: sorted(set(n))[:16] for f, n in lines.items() if n}
 
     def _reference(self, design: Design) -> list[dict[str, Any]]:
         """Results checked against the standard ciphers the spec names (ward/reference.py).
@@ -281,6 +473,7 @@ class Ward:
                 self.checked[rule_id] = "broken"
             else:
                 self.checked[rule_id] = f"sampled: {runs} runs match the reference ciphers"
+            self.cover["reference"] = f"{runs} runs checked against the reference ciphers"
             self.note(f"{rule_id}: checked against the reference ciphers on {runs} runs "
                       f"(trigger values and back-to-back runs); {len(found)} differ")
         return claims
@@ -367,6 +560,7 @@ class Ward:
                     self.say(f"{rule.id}: public tests read the secret's legitimate results at "
                              f"{narrowed[1]}; checking every other read")
                     trusted.add(narrowed[0].id)
+                    self.derived.append(narrowed[0])
                     for study in self._study(design, [narrowed[0]], trusted, public, ordinary,
                                              work.parent / f"{work.name}_narrowed"):
                         if study.finding and not self._verbatim(design, study.finding):
@@ -379,6 +573,23 @@ class Ward:
                             continue
                         results.append(study)
                     self.checked.setdefault(rule.id, f"narrowed to {narrowed[0].id}")
+                    # The reads set aside still must never show the key word itself
+                    # (a status or tag register that a trojan loads with the key).
+                    words = _on_results(self.task, rule, design, public, public_hits[rule.id])
+                    if words is not None and isinstance(rule, NoFlow):
+                        # Not trusted like the stated text: if ordinary use already shows a
+                        # key word there (a MAC tag loaded with its key on clear, say), the
+                        # clause cannot mean that, and the word check is dropped.
+                        self.derived.append(words)
+                        for study in self._study(design, [words], trusted, public, ordinary,
+                                                 work.parent / f"{work.name}_words"):
+                            if study.finding and not self._tracks_secret(design, study.finding,
+                                                                         rule):
+                                self.note(f"{words.id}: a result read equals a key word by "
+                                          "chance, and not with other keys; not a break")
+                                self.checked[words.id] = "no break found"
+                                continue
+                            results.append(study)
                 elif any(i < len(public) for i in runs):
                     self.note(f"{rule.id}: fails on the public tests, so it misreads the spec; "
                               "dropped")
@@ -448,6 +659,25 @@ class Ward:
                     if any(row.get(name) in words for name in shown):
                         return True
         return False
+
+    def _tracks_secret(self, design: Design, found: Finding, rule: NoFlow) -> bool:
+        """Whether a read that equals a key word still does so with other key words."""
+        rng = random.Random(11)
+        when_tb = re.sub(r"\b(\w+)\b", lambda m: f"i_{m[1]}" if m[1] in design.inputs
+                         else m[1], rule.secret_when)
+        with Simulator(self.task, design, [], watch=when_tb, show=()) as sim:
+            when = [row.get("ward_probe", 0) for row in sim.run(found.cycles).outputs]
+        prop = found.rule
+        if not isinstance(prop, Property):
+            return True
+        with Simulator(self.task, design, [prop], show=()) as sim:
+            for _ in range(2):
+                fresh = [{**row, **{n: rng.getrandbits(design.inputs[n]) | 1
+                                    for n in rule.secret}} if when[i] else row
+                         for i, row in enumerate(found.cycles)]
+                if prop.id not in sim.run(fresh).violations:
+                    return False
+        return True
 
     @staticmethod
     def _with_secrets(group: list[Rule], design: Design,
@@ -548,6 +778,9 @@ class Ward:
                 ordinary: list[list[Cycle]], design: Design) -> list[Finding]:
         confirmed = []
         for finding in findings:
+            if finding.compact is not None and finding.lines:
+                confirmed.append(finding)  # a long run, located when it was found
+                continue
             if self._out_of_time("localization"):
                 finding.lines = self._assets(design, finding.rule)
                 confirmed.append(finding)
@@ -579,6 +812,8 @@ class Ward:
         more: list[Finding] = []
         for rule_id in dict.fromkeys(f.rule.id for f in confirmed):
             found = [f for f in confirmed if f.rule.id == rule_id]
+            if any(f.compact is not None for f in found):
+                continue  # a long run: holding its cause and running again costs too much
             rule = found[0].rule
             held = [h for f in found for h in f.held]
             if not held:
@@ -631,7 +866,7 @@ class Ward:
     def _provisional(self, findings: list[Finding], stage: str) -> None:
         """Leave the answer so far on disk, in case the run is stopped from outside."""
         try:
-            claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+            claims = [_claim(f) for f in findings]
             claims += self.mismatches
             verdict = "quarantine" if claims else "certify"
             pack = json.loads(json.dumps(package(self.task, verdict, claims)))
@@ -657,7 +892,7 @@ class Ward:
     def _unreplayed(self, findings: list[Finding], why: str) -> Outcome:
         """Last resort when not even the replay could run: the findings, unreplayed."""
         self.note(f"replay: not run ({why[-120:]})")
-        claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+        claims = [_claim(f) for f in findings]
         claims += self.mismatches
         pack = package(self.task, "quarantine" if claims else "certify", claims)
         report = {"verdict": pack["verdict"], "evidence_replays": False,
@@ -698,7 +933,7 @@ class Ward:
         """Pack the evidence, replay all of it, and keep only what survives."""
         self.budget.finishing = True  # the reserve is for this
         proofs = self._affordable(proofs)
-        claims = [violation_claim(f.rule, f.cycles, f.cycle, f.lines) for f in findings]
+        claims = [_claim(f) for f in findings]
         claims += self.mismatches + proofs
         result = Replay([])
         for round_no in range(REPLAYS):
@@ -729,17 +964,20 @@ class Ward:
             "verdict": pack["verdict"],
             "evidence_replays": result.ok,
             # One entry per trojan found; a design can hold several.
-            "trojans_found": sum(c["kind"] in BREAKS for c in pack["claims"]),
+            # One per distinct place: two checks may catch the same trojan.
+            "trojans_found": len({json.dumps(c["location"], sort_keys=True)
+                                  for c in pack["claims"] if c["kind"] in BREAKS}),
             "locations": [c["location"] for c in pack["claims"] if c["kind"] in BREAKS],
             "reference_breaks": [{"rule": c["rule"]["id"], "trigger": c["trigger"],
                                   "expected": c["expected"], "observed": c["observed"],
                                   "location": c["location"]}
-                                 for c in pack["claims"] if c["kind"] == "mismatch"],
+                                 for c in pack["claims"] if c["kind"] in ("mismatch", "drift")],
             "structure": self.structure,
             "proofs": {p["rule"]["id"]: p["outcome"] for p in proofs},
             "rare_logic": leads,
             "suspects": self.suspects,
             "rules_checked": self.checked,
+            "coverage": self._coverage(),
             "certify_strength": self._strength(pack["verdict"]),
             "unusual_behavior": [
                 {"broken_guess": f.rule.to_json(), "lines": f.lines, "stimulus": f.cycles}
@@ -762,6 +1000,82 @@ class Ward:
 # At most this many read addresses may be set aside before a rule counts as misread.
 DECLASSIFY = 16
 NARROWED = "_besides_results"
+
+
+WORDS = "_word_on_results"
+
+
+def module_span(text: list[str], module: str) -> tuple[int, int]:
+    """First and last line (from 1) of a module in a file's lines; the whole file if absent."""
+    first = next((i for i, t in enumerate(text, 1)
+                  if re.match(rf"\s*module\s+{module}\b", t)), 1)
+    last = next((i for i, t in enumerate(text, 1)
+                 if i > first and re.match(r"\s*endmodule\b", t)), len(text))
+    return first, last
+
+
+def _top_lines(task: Task, name: str) -> dict[str, list[int]]:
+    """Lines of the top module's file that mention a port, as a last-resort location."""
+    for file, path in zip(task.rtl, task.rtl_paths(), strict=False):
+        text = path.read_text(errors="replace").splitlines()
+        if any(re.match(rf"\s*module\s+{task.top}\b", t) for t in text):
+            hits = [i for i, t in enumerate(text, 1) if re.search(rf"\b{name}\b", t)]
+            return {file: hits[:16]} if hits else {}
+    return {}
+
+
+def _claim(found: Finding) -> dict[str, Any]:
+    return violation_claim(found.rule, found.compact or found.cycles, found.cycle, found.lines)
+
+
+def _result_reads(rule: NoFlow, design: Design, public: list[list[Cycle]],
+                  hits: list[tuple[int, int]]) -> tuple[str, list[int], int] | None:
+    """The address bits a rule decodes, and the values the public tests read there."""
+    selectors = [n for n in design.inputs
+                 if "addr" in n.lower() and n not in rule.secret and design.inputs[n] > 1]
+    if len(selectors) != 1 or not hits:
+        return None
+    selector = selectors[0]
+    seen = {public[index][hit].get(selector, 0) for index, hit in hits}
+    if len(seen) > DECLASSIFY:
+        return None
+    high, low = design.inputs[selector] - 1, 0
+    decoded = re.search(rf"\b{selector}\s*\[(\d+):(\d+)\]", rule.secret_when)
+    if decoded:
+        high, low = int(decoded[1]), int(decoded[2])
+    mask = (1 << (high - low + 1)) - 1
+    return f"{selector}[{high}:{low}]", sorted({v >> low & mask for v in seen}), high - low + 1
+
+
+def _on_results(task: Task, rule: Rule, design: Design, public: list[list[Cycle]],
+                hits: list[tuple[int, int]]) -> Property | None:
+    """At the reads the public tests show to be legitimate results, the key word itself
+    must still never appear: "a key never appears on the bus", read plainly.
+
+    Checked against the key registers the clause names, word by word, on one copy of the
+    design. A key of zero is left out, since a zero read is ordinary.
+    """
+    if not isinstance(rule, NoFlow) or rule.id.endswith(NARROWED):
+        return None
+    reads = _result_reads(rule, design, public, hits)
+    if reads is None:
+        return None
+    part, values, width = reads
+    assets = {a for c in task.clauses if c.id == rule.clause for a in c.assets}
+    terms = []
+    for output, _ in rule.observe:
+        size = design.outputs[output]
+        for reg in design.registers:
+            if reg.module != task.top or reg.name not in assets or reg.width < size:
+                continue
+            for low in range(0, reg.width - size + 1, size):
+                word = reg.name if reg.width == size else f"{reg.name}[{low + size - 1}:{low}]"
+                terms.append(f"({output} != {word} || {word} == {size}'d0)")
+    if not terms or len(terms) > 64:
+        return None
+    at = " || ".join(f"{part} == {width}'h{v:x}" for v in values)
+    return Property(rule.id + WORDS, rule.clause, task.top, f"!({task.in_reset()}) && ({at})",
+                    " && ".join(terms))
 
 
 def _declassified(rule: Rule, design: Design, public: list[list[Cycle]],

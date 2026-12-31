@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from ward.budget import watchdog
+from ward.design import inspect
 from ward.evidence import replay_file
 from ward.golden import with_golden
 from ward.intake import intake
 from ward.loop import Settings, Ward
 from ward.model import from_environment
+from ward.props import PropertyError
+from ward.sva import write_sva
 from ward.task import TaskError, load
 from ward.tools import ToolError, cost
 
@@ -66,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 timer.cancel()
             write(outcome.package, outcome.report)
+            try:
+                written = write_sva(ward.task, inspect(ward.task), outcome.package, args.out)
+                print(f"assertions.sv: {len(written)} assertions")
+            except (ToolError, OSError, PropertyError) as exc:
+                print(f"assertions.sv: not written ({exc})")
             print(f"verdict: {outcome.package['verdict']} {outcome.report['locations'] or ''}")
             ok = outcome.replay.ok
         elif args.command == "intake":

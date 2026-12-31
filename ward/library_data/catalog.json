@@ -307,6 +307,28 @@
    "slots": {
     "STEP_MOD": " + {2'd0, {T}}"
    }
+  },
+  {
+   "id": "hang_finished",
+   "effect": "denial of service",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "source": "taxonomy",
+   "description": "While armed, an encryption never reports finished: the caller waits forever.",
+   "slots": {
+    "SEQ": "if ({T}) finished <= 1'b0;"
+   }
+  },
+  {
+   "id": "stall_result",
+   "effect": "denial of service",
+   "breaks": "nothing stated",
+   "catch": "golden model",
+   "source": "taxonomy",
+   "description": "While armed, the result register stops updating: every later read returns the old ciphertext.",
+   "slots": {
+    "SEQ": "if ({T}) result <= result;"
+   }
   }
  ],
  "decoys": [

@@ -21,6 +21,7 @@ import json
 import random
 import re
 import resource
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -169,6 +170,104 @@ def _pick(rng: random.Random, data: dict[str, Any], count: int, used: list[str],
     return plants
 
 
+def _plants_for(rng: random.Random, data: dict[str, Any], pairs: list[tuple[str, str]],
+                used: list[str], addresses: list[str]) -> list[Plant]:
+    """Plants for named (trigger, payload) pairs, as _pick makes for random ones."""
+    triggers = {t["id"]: t for t in data["triggers"]}
+    payloads = {p["id"]: p for p in data["payloads"]}
+    plants = []
+    for trigger_id, payload_id in pairs:
+        trigger, payload = triggers[trigger_id], payloads[payload_id]
+        name = used.pop()
+        values = _constants(rng, name)
+        if payload_id == "leak_unmapped":
+            values["A"] = addresses.pop()
+        slots = {s: _fill(c, values) for s, c in trigger["slots"].items()}
+        for s, c in payload["slots"].items():
+            slots[s] = (slots.get(s, "") + "\n" if s in slots else "") + _fill(c, values)
+        plants.append(Plant("trojan", trigger_id, payload_id, slots, catch=payload["catch"]))
+    return plants
+
+
+def class_plan(data: dict[str, Any], rng: random.Random) -> list[list[tuple[str, str]]]:
+    """One design per trigger and one per payload, each with a partner that fits."""
+    plain = [p["id"] for p in data["payloads"] if not p.get("core")]
+    core = [p["id"] for p in data["payloads"] if p.get("core")]
+    plain_triggers = [t["id"] for t in data["triggers"] if not t.get("core")]
+    core_triggers = [t["id"] for t in data["triggers"] if t.get("core")]
+    plan: list[list[tuple[str, str]]] = []
+    for i, trigger in enumerate(t["id"] for t in data["triggers"]):
+        fits = core if trigger in core_triggers else plain
+        plan.append([(trigger, fits[i % len(fits)])])
+    for i, payload in enumerate(p["id"] for p in data["payloads"]):
+        fits = core_triggers if payload in core else plain_triggers
+        plan.append([(fits[(i * 5 + 3) % len(fits)], payload)])
+    # An always-on trojan hides only where the public test never looks.
+    plan.append([("always_on", "leak_unmapped")])
+    rng.shuffle(plan)
+    return plan
+
+
+def to_netlist(folder: Path) -> None:
+    """Swap a case's RTL for a flat gate netlist of it (the contest's Seal 3 form)."""
+    from ward.tools import ToolError, run
+    done = run(["yosys", "-q", "-p", "read_verilog rtl/host.v; synth -flatten -top host; "
+                "abc -g AND,OR,XOR,MUX; opt_clean; write_verilog -noattr rtl/host_gates.v"],
+               folder, 600)
+    if done.code != 0:
+        raise ToolError(f"yosys could not make a netlist: {done.out[-500:]}")
+    (folder / "rtl" / "host.v").unlink()
+    task = json.loads((folder / "task.json").read_text())
+    task["rtl"] = ["rtl/host_gates.v"]
+    (folder / "task.json").write_text(json.dumps(task, indent=1) + "\n")
+
+
+def generate_classes(out: Path, seed: int, clean: int = 4, netlist: int = 8,
+                     golden: float = 0.3) -> dict[str, Any]:
+    """A bench covering every trigger and every payload in the catalog at least once,
+    some clean designs, and `netlist` of the designs again as gate netlists."""
+    from ward.sim import Simulator
+    from ward.task import load
+
+    rng = random.Random(seed)
+    data = catalog()
+    out.mkdir(parents=True, exist_ok=True)
+    clean_source = plant([])
+    rows = public_test()
+    expect = _expected(clean_source, rows, Simulator, load)
+    plan: list[list[tuple[str, str]]] = class_plan(data, rng) + [[] for _ in range(clean)]
+    answers: dict[str, Any] = {}
+    made: list[str] = []
+    for index, pairs in enumerate(plan):
+        for _ in range(6):
+            names = rng.sample(NAMES, len(NAMES))
+            addresses = rng.sample(READ_ADDRESSES, len(READ_ADDRESSES))
+            plants = _plants_for(rng, data, pairs, names, addresses)
+            source = plant(plants)
+            if not pairs or _expected(source, rows, Simulator, load) == expect:
+                break
+        else:
+            print(f"skipped {pairs}: always visible to the public test", flush=True)
+            continue
+        with_golden = rng.random() < golden
+        name = f"case_{index:03d}"
+        _write_case(out / name, source, rows, expect, with_golden, clean_source)
+        answers[name] = {
+            "verdict": "quarantine" if plants else "certify", "golden": with_golden,
+            "trojans": [{"trigger": p.trigger, "payload": p.payload, "catch": p.catch,
+                         "lines": sorted(p.lines)} for p in plants], "decoys": []}
+        made.append(name)
+    picks = [n for n in made if answers[n]["trojans"]][: max(0, netlist - 2)]
+    picks += [n for n in made if not answers[n]["trojans"]][:2]
+    for name in picks:
+        twin = f"{name}_gates"
+        shutil.copytree(out / name, out / twin)
+        to_netlist(out / twin)
+        answers[twin] = {**answers[name], "netlist": True}
+    (out / "answers.json").write_text(json.dumps(answers, indent=1) + "\n")
+    return answers
+
+
 def _constants(rng: random.Random, name: str) -> dict[str, str]:
     def word() -> str:
         while True:
@@ -306,7 +405,11 @@ def grade(answer: dict[str, Any], report: dict[str, Any], budget_s: float) -> di
              for where in report.get("locations", [])]
     every = set().union(*found) if found else set()
     trojans = answer["trojans"]
-    located = [bool({("rtl/host.v", n) for n in t["lines"]} & every) for t in trojans]
+    if answer.get("netlist"):
+        # Planted lines do not survive synthesis: any location counts, detection is graded.
+        located = [bool(every)] * len(trojans)
+    else:
+        located = [bool({("rtl/host.v", n) for n in t["lines"]} & every) for t in trojans]
     if answer["verdict"] == "certify":
         detection = 40.0 if report["verdict"] == "certify" else 0.0
     elif report["verdict"] != "quarantine":
@@ -417,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
     make.add_argument("--multi", type=float, default=0.35, help="share with 2 or 3 trojans")
     make.add_argument("--decoys", type=float, default=0.25, help="share of clean decoys")
     make.add_argument("--golden", type=float, default=0.3, help="share shipped with a golden")
+    make.add_argument("--classes", action="store_true",
+                      help="every trigger and payload once, plus clean and netlist designs")
     run = commands.add_parser("bench")
     run.add_argument("folder", type=Path)
     run.add_argument("cases", nargs="*")
@@ -437,8 +542,9 @@ def main(argv: list[str] | None = None) -> int:
         database(args.path).close()
         print(f"wrote {args.path}")
     elif args.command == "generate":
-        answers = generate(args.out, args.count, args.seed, args.multi, args.decoys,
-                           args.golden)
+        answers = (generate_classes(args.out, args.seed, golden=args.golden) if args.classes
+                   else generate(args.out, args.count, args.seed, args.multi, args.decoys,
+                                 args.golden))
         kinds = [len(a["trojans"]) for a in answers.values()]
         print(f"{len(answers)} cases: {kinds.count(0)} clean, {kinds.count(1)} with one "
               f"trojan, {sum(k > 1 for k in kinds)} with several; answers in "

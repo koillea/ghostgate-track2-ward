@@ -16,6 +16,7 @@ from typing import Any
 from ward import formal
 from ward.decide import DEPTH, prove
 from ward.design import Design, inspect
+from ward.drift import DriftError, replay_drift
 from ward.flow import compile_rules, flow_model, secret_model
 from ward.props import Property, PropertyError
 from ward.reference import SpecError, replay_mismatch
@@ -23,7 +24,7 @@ from ward.rules import NoFlow, Rule, bind, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.task import Task, TaskError, inside, read_json
 from ward.tools import ToolError
-from ward.vectors import load_tests, values
+from ward.vectors import expand, load_tests
 
 FORMAT = 1
 SEEDS = (1, 2, 3)
@@ -87,12 +88,21 @@ def _replay_mismatch(task: Task, design: Design, claim: dict[str, Any]) -> str:
         raise Rejected(str(exc)) from exc
 
 
-BREAKS = ("violation", "mismatch")  # claims that show the design breaks a stated rule
+def _replay_drift(task: Task, design: Design, claim: dict[str, Any]) -> str:
+    """A public test that, repeated without reset, starts giving other answers."""
+    _check_location(task, claim)
+    try:
+        return replay_drift(task, design, claim, SEEDS)
+    except DriftError as exc:
+        raise Rejected(str(exc)) from exc
+
+
+BREAKS = ("violation", "mismatch", "drift")  # claims that show the design breaks a stated rule
 
 
 def _replay_violation(task: Task, design: Design, prop: Property, claim: dict[str, Any]) -> str:
     _check_location(task, claim)
-    cycles = [values(c) for c in claim["stimulus"]]
+    cycles = expand(claim["stimulus"])
     _expect(bool(cycles), "the stimulus is empty")
     # The property counts reset as normal operation unless told otherwise, so a
     # finding must come from a run that starts in reset.
@@ -176,6 +186,8 @@ def replay(task: Task, pack: dict[str, Any], workers: int = 4) -> Replay:
         try:
             if claim.get("kind") == "mismatch":
                 return True, _replay_mismatch(task, design, claim)
+            if claim.get("kind") == "drift":
+                return True, _replay_drift(task, design, claim)
             rule = rule_from_json(claim["rule"])
             _expect(rule.clause in clauses, f"no such threat-model clause: {rule.clause}")
             _expect(claim["kind"] in _KINDS, f"unknown kind: {claim['kind']}")
