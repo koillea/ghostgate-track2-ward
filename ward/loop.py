@@ -606,6 +606,15 @@ class Ward:
                     self.checked[rule.id] = "broken"
                     cycles = self._with_secrets(group, design, ordinary)[index]
                     found = Finding(rule, cycles[: runs[index] + 1], runs[index], {})
+                    if (rule.id.removesuffix(NARROWED) in self.verbatim
+                            and not self._verbatim(design, found)):
+                        # The output depends on the key but does not show it: not a break
+                        # as written. The solver can still look for a run that shows it.
+                        self.note(f"{rule.id}: a random run's output depends on the secret "
+                                  "but does not show it; searching on")
+                        self.checked[rule.id] = "not yet checked"
+                        left.append(rule)
+                        continue
                     results.append(Study(found, None, set(runs)))
                 else:
                     left.append(rule)
@@ -635,7 +644,8 @@ class Ward:
 
     def _verbatim(self, design: Design, found: Finding) -> bool:
         """Whether a narrowed rule's break shows a secret word itself on an observed output,
-        in the witness or in the witness with fresh secret words."""
+        in the witness with fresh secret words each time (not only for the words the
+        solver chose)."""
         rule = found.rule
         if not isinstance(rule, NoFlow):
             return True
@@ -653,14 +663,16 @@ class Ward:
                 tries.append([{**row, **{n: rng.getrandbits(design.inputs[n]) | 1
                                          for n in rule.secret}} if when[i] else row
                               for i, row in enumerate(plain)])
-            for cycles in tries:
+            # The fresh secrets must show too: a solver can pick inputs that make one
+            # result equal one key word by chance, but a real flow carries any key word.
+            for cycles in tries[1:]:
                 trace = sim.run(cycles).outputs
                 words = {cycles[i].get(n, 0) for i in range(len(cycles)) if when[i]
                          for n in rule.secret} - {0}
-                for row in trace[: found.cycle + 2]:
-                    if any(row.get(name) in words for name in shown):
-                        return True
-        return False
+                if not any(row.get(name) in words for row in trace[: found.cycle + 2]
+                           for name in shown):
+                    return False
+        return True
 
     def _tracks_secret(self, design: Design, found: Finding, rule: NoFlow) -> bool:
         """Whether a read that equals a key word still does so with other key words."""

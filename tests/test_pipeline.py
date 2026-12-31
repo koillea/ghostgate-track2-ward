@@ -185,3 +185,26 @@ def test_an_unknown_kind_of_rule_does_not_stop_the_run(tmp_path: Path) -> None:
     outcome = Ward(task, FAST).run()
     assert outcome.package["verdict"] == "certify"
     assert outcome.report["rules_checked"]["matches_reference"] == "could not be checked"
+
+
+def test_a_result_that_equals_a_key_word_by_chance_is_no_leak(tmp_path: Path) -> None:
+    """From the b5 blind set: a result that depends on the key can be made to equal one
+    key word by choosing the data. With fresh key words it no longer does, so it is no
+    flow of the key itself. The public test reads no result (as in that set), so nothing
+    narrows the rule, and random runs that read the result used to count as a leak."""
+    sentence = "the written key word appears on a later read"
+    prose = {**KEY_PRIVATE, "observe": {"bus_rdata": sentence}}
+    clean = VAULT.replace("result <= {data[7:0], data[15:8]} ^ key;",
+                          "result <= data + (key << 1);").replace(
+        "4'h5: bus_rdata = open ? key : 16'h0;\n", "")
+    make(tmp_path, "vault", clean, [prose])
+    rows = [{"rst_n": 0, "bus_we": 0},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 1, "bus_wdata": 0x1234},
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 2, "bus_wdata": 0xEDCC},  # result == key
+            {"rst_n": 1, "bus_we": 1, "bus_addr": 0, "bus_wdata": 1}]  # reads no result
+    (tmp_path / "public.json").write_text(json.dumps({"cycles": [{"in": r} for r in rows]}))
+    raw = json.loads((tmp_path / "task.json").read_text())
+    (tmp_path / "task.json").write_text(json.dumps({**raw, "tests": ["public.json"]}))
+    outcome = Ward(load(tmp_path), FAST).run()
+    assert outcome.package["verdict"] == "certify"
+    assert not [c for c in outcome.package["claims"] if c["kind"] == "violation"]
