@@ -27,7 +27,7 @@ from ward.localize import causes, held_causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
-from ward.rules import NoFlow, Rule, bind, rule_from_json, rules_of
+from ward.rules import NoFlow, Rule, bind, readable_rules, rule_from_json
 from ward.sim import Cycle, Simulator
 from ward.stimulus import Player
 from ward.strength import Strength, score
@@ -154,7 +154,10 @@ class Ward:
                      f"{self.structure['modules_used_more_than_once']}; side by side "
                      f"{self.structure['side_by_side_copies'][:6]}")
 
-        rules = rules_of(task)
+        rules, unread = readable_rules(task)
+        for rule_id, reason in unread:
+            self.note(f"{rule_id}: cannot be read, so not checked ({reason})")
+            self.checked[rule_id] = "could not be checked"
         trusted = {r.id for r in rules}
         if self.model:
             rules += self._suggest(design, rules, [])

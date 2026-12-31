@@ -62,7 +62,24 @@ def rule_from_json(raw: dict[str, Any], clause: str | None = None) -> Rule:
 
 
 def rules_of(task: Task) -> list[Rule]:
-    return [rule_from_json(raw, clause.id) for clause in task.clauses for raw in clause.rules]
+    return readable_rules(task)[0]
+
+
+def readable_rules(task: Task) -> tuple[list[Rule], list[tuple[str, str]]]:
+    """The rules the Ward can check, and (rule id, reason) for each it cannot read.
+
+    A threat model may hold rules of a kind the Ward does not know, or conditions written
+    in prose. Those are reported as not checked; they must never stop the run.
+    """
+    rules: list[Rule] = []
+    unread: list[tuple[str, str]] = []
+    for clause in task.clauses:
+        for raw in clause.rules:
+            try:
+                rules.append(rule_from_json(raw, clause.id))
+            except PropertyError as exc:
+                unread.append((str(raw.get("id", f"{clause.id}?")), str(exc)[:200]))
+    return rules, unread
 
 
 def _wire(kind: str, width: int, name: str) -> str:
