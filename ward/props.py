@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from ward.svref import helpers
 from ward.task import Task
 
 READMEM = re.compile(r'(\$readmem[hb]\s*\(\s*)"([^"/][^"]*)"')
@@ -136,7 +137,9 @@ def attach(task: Task, props: list[Property], dest: Path, gates: bool = False) -
             end = match.end() - len("endmodule")
             write = _line if gates else _block
             clock = _clock(match[0], task.clock)
-            block = "".join(write(p, clock) for p in props if p.module == match[1])
+            mine = [p for p in props if p.module == match[1]]
+            block = "".join(write(p, clock) for p in mine)
+            block += helpers([e for p in mine for e in (p.when, p.expect)])
             placed.update(p.id for p in props if p.module == match[1])
             if match[1] == task.top and not gates and task.has_reset:
                 block += f"\n`ifdef FORMAL\n  initial assume ({task.in_reset()});\n`endif\n"

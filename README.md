@@ -93,8 +93,18 @@ written). The second catches payloads that only freeze or repeat a result.
 Gate netlists (Yosys `write_verilog` output) are read like RTL; locations then point at gate lines.
 Each run also writes `formal/`: a copy of the design with every proven property as an
 immediate assertion inside its own module, an assumption that the run starts in reset,
-`ward.sby`, and the log of SymbiYosys proving them (`status.json` says which passed).
-Open-source Yosys reads this form; it does not read concurrent SVA or `bind`.
+`ward.sby` (one SymbiYosys task per property: `sby -f ward.sby` proves all, `sby -f ward.sby
+<id>` one), and each proof's log in `runs/` (`status.json` says which passed and how many
+planted faults each property caught). Open-source Yosys reads this form; it does not read
+concurrent SVA or `bind`.
+
+Step properties (`ward/stepcheck.py`) compare a cipher core with the standard one clock at a
+time. From ordinary runs the Ward finds a pair of registers whose next value is one reference
+round of the current one (PRESENT-80 so far), the counter that numbers the key schedule, and
+when the core loads, holds and writes its result; the Verilog reference steps (`ward/svref.py`)
+come from the cipher paper, not the design. Properties mined from the design describe a fault
+the design carries everywhere; these break on it. On a PRESENT core they kill every planted
+fault that changes the ciphertext.
 Each run writes `assertions.sv`: every rule as a concurrent SVA assertion in a checker module
 bound to its module (`bind host ward_sva_host ...`), and each secret rule as the two-copy wrapper
 the Ward checks, with its assertion inside. The report's `coverage` says, per class, how far
@@ -195,6 +205,7 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/ciphers.py`, `ward/reference.py` | Reference cipher models, and checking results against a spec's formula |
 | `ward/drift.py` | Public tests repeated without reset, and with values written between passes |
 | `ward/sva.py` | The rules as SystemVerilog assertions (`assertions.sv`) |
+| `ward/stepcheck.py`, `ward/svref.py` | Step properties against reference cipher rounds |
 | `ward/export.py` | `formal/`: proven properties as in-module asserts, a SymbiYosys job and its proof log |
 
 ## Known limits

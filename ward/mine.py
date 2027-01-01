@@ -120,11 +120,21 @@ def _guards(literals: dict[str, int], allowed: int, everything: int) -> list[tup
 
 def mine(task: Task, design: Design, runs: list[list[Cycle]]) -> list[tuple[Property, int]]:
     """Guesses, each with the number of samples that support it."""
+    from ward import stepcheck  # noqa: PLC0415 - it builds on this module
+
     scopes = relevant(task, design)
-    if not scopes:
+    stepped = [s for s in stepcheck.scopes_for(design) if s not in scopes]
+    if not scopes and not stepped:
         return []
-    return [guess for scope, samples in zip(scopes, sample(task, design, scopes, runs), strict=True)
-            for guess in _guess(task, design, scope, samples)]
+    clause = stepcheck.clause_for(task)
+    found = []
+    for scope, samples in zip(scopes + stepped, sample(task, design, scopes + stepped, runs),
+                              strict=True):
+        if scope in scopes:
+            found += _guess(task, design, scope, samples)
+        if clause:
+            found += stepcheck.guesses(task, design, scope, samples, clause)
+    return found
 
 
 def _guess(task: Task, design: Design, scope: Scope,

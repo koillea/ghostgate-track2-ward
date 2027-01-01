@@ -27,7 +27,15 @@ from ward.localize import causes, held_causes, locate, sleeping
 from ward.mine import mine
 from ward.model import Model, suggest_rules
 from ward.props import Property, PropertyError
-from ward.reference import SpecError, calibrate, equivalence_rules, read_spec, search
+from ward.reference import (
+    SpecError,
+    calibrate,
+    equivalence_rules,
+    random_run,
+    read_spec,
+    schedule,
+    search,
+)
 from ward.reference import claim as mismatch_claim
 from ward.rules import FROM_PROSE, NoFlow, Rule, as_written, bind, readable_rules, rule_from_json
 from ward.sim import Cycle, Simulator
@@ -40,6 +48,7 @@ from ward.vectors import load_tests
 T = TypeVar("T")
 MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
+STEP_PROOF_S = 90
 EXPLORE = 0.12  # share of the time for waking suspect logic
 LANES = 64  # runs the gate simulator plays at once
 MORE_PER_RULE = 3  # further trojans looked for behind each broken rule
@@ -115,6 +124,7 @@ class Ward:
         self.structure: dict[str, Any] = {}
         self.verbatim: set[str] = set()  # rules whose break must show the secret itself
         self.mismatches: list[dict[str, Any]] = []  # results that differ from the reference
+        self.whole: list[list[Cycle]] = []  # runs that finish whole operations (reference)
         self.chosen: list[list[Cycle]] = []
         self.woke: list[tuple[list[Cycle], tuple[tuple[str, int, int], ...]]] = []
         self.derived: list[Rule] = []  # rules made from stated ones (narrowed, word by word)
@@ -224,14 +234,15 @@ class Ward:
         # A failure in a step that only adds to the verdict must not cost the verdict.
         nothing: tuple[list[dict[str, Any]], list[Finding]] = ([], [])
         mined, surprises = self._optional(
-            "mining", lambda: self._mine(design, ordinary, work), nothing)
+            "mining", lambda: self._mine(design, ordinary + self.whole, work), nothing)
         proofs += mined
         kept = [rule_from_json(p["rule"]) for p in proofs]
         strength: Strength | None = None
         if kept and self.left() > settings.seconds * 0.3:
             until = self.left() - min(300, settings.seconds * 0.05)
             strength = self._optional("strength", lambda: score(
-                task, kept, ordinary[: len(public) + 4], settings.faults, settings.workers,
+                task, kept, ordinary[: len(public) + 4] + self.whole, settings.faults,
+                settings.workers,
                 more=lambda: self.left() > until), None)
         if strength:
             self.say(f"strength: rules catch {len(strength.active - strength.missed)} of "
@@ -465,6 +476,12 @@ class Ward:
                 spec = read_spec(self.task, design, rule_id, clause)
                 with Simulator(self.task, design, show=(spec.rdata,)) as sim:
                     cal = calibrate(self.task, spec, sim, self.say)
+                    # Ordinary runs are often shorter than one operation; mining and
+                    # fault scoring also get runs that finish several.
+                    rng = random.Random(len(self.whole))
+                    self.whole.append(schedule(self.task, spec,
+                                               [random_run(spec, rng) for _ in range(3)],
+                                               cal.wait))
                     found, runs = search(self.task, design, spec, sim, cal,
                                          lambda: self.left() > 30, self.say, self.woke)
             except SpecError as exc:
@@ -764,7 +781,8 @@ class Ward:
             model = property_model(net, [guess[0]])
             if len(model.graph.left) > COSTLY:
                 return False, None  # replaying its proof would cost more than it is worth
-            return prove(model, 10)
+            # A step property compares with a whole reference round, which takes longer.
+            return prove(model, STEP_PROOF_S if guess[0].id.startswith("step_") else 10)
 
         with ThreadPoolExecutor(self.settings.workers) as pool:
             for (prop, support), (proven, cycles) in zip(

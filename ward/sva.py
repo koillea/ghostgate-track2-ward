@@ -21,9 +21,10 @@ from typing import Any
 from ward.design import Design
 from ward.props import Property, PropertyError
 from ward.rules import NoFlow, bind, rule_from_json
+from ward.svref import NAMES, helpers
 from ward.task import Task
 
-KEYWORDS = {"past", "stable", "changed", "rose", "fell"}
+KEYWORDS = {"past", "stable", "changed", "rose", "fell"} | NAMES
 
 
 def _names(expr: str) -> set[str]:
@@ -105,7 +106,8 @@ def write_sva(task: Task, design: Design, package: dict[str, Any], dest: Path) -
         ports = ",\n  ".join(
             f"input logic {'' if widths.get(n, 1) == 1 else f'[{widths[n] - 1}:0] '}{n}"
             for n in sorted(used))
-        parts += [f"module ward_sva_{module} (\n  {ports}\n);", *lines, "endmodule",
+        parts += [f"module ward_sva_{module} (\n  {ports}\n);", *lines,
+                  helpers(lines).rstrip("\n"), "endmodule",
                   f"bind {module} ward_sva_{module} ward_sva_{module}_i (.*);", ""]
     parts += pairs
     others = [c for c in claims if c["kind"] in ("mismatch", "drift")]

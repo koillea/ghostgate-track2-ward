@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 proved = write_formal(getattr(ward, "original", ward.task), outcome.package,
                                       args.out, seconds=FORMAL_S,
-                                      report=outcome.report)
+                                      report=outcome.report, workers=args.workers)
                 print(f"formal/: {proved.get('proven', 0)} of {len(proved['properties'])} "
                       "properties proven again in SymbiYosys")
             except (ToolError, OSError, PropertyError) as exc:
