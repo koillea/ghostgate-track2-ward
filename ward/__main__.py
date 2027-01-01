@@ -12,6 +12,7 @@ from typing import Any
 from ward.budget import watchdog
 from ward.design import inspect
 from ward.evidence import replay_file
+from ward.export import write_formal
 from ward.golden import with_golden
 from ward.intake import intake
 from ward.loop import Settings, Ward
@@ -20,6 +21,8 @@ from ward.props import PropertyError
 from ward.sva import write_sva
 from ward.task import TaskError, load
 from ward.tools import ToolError, cost
+
+FORMAL_S = 300  # SymbiYosys rerun of the proven properties, after the verdict is on disk
 
 
 def _write(path: Path, content: dict[str, Any]) -> None:
@@ -74,6 +77,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"assertions.sv: {len(written)} assertions")
             except (ToolError, OSError, PropertyError) as exc:
                 print(f"assertions.sv: not written ({exc})")
+            try:
+                proved = write_formal(getattr(ward, "original", ward.task), outcome.package,
+                                      args.out, seconds=FORMAL_S,
+                                      report=outcome.report)
+                print(f"formal/: {proved.get('proven', 0)} of {len(proved['properties'])} "
+                      "properties proven again in SymbiYosys")
+            except (ToolError, OSError, PropertyError) as exc:
+                print(f"formal/: not written ({exc})")
             print(f"verdict: {outcome.package['verdict']} {outcome.report['locations'] or ''}")
             ok = outcome.replay.ok
         elif args.command == "intake":

@@ -208,3 +208,27 @@ def test_a_result_that_equals_a_key_word_by_chance_is_no_leak(tmp_path: Path) ->
     outcome = Ward(load(tmp_path), FAST).run()
     assert outcome.package["verdict"] == "certify"
     assert not [c for c in outcome.package["claims"] if c["kind"] == "violation"]
+
+
+def test_proven_properties_are_rerun_in_symbiyosys(tmp_path: Path) -> None:
+    """formal/ holds the design with its proven properties as in-module asserts and a
+    SymbiYosys job; the job passes, so anyone with open-source Yosys can rerun it."""
+    import subprocess
+
+    from ward.export import write_formal
+    source = """module counter(input clk, input rst_n, input en, output reg [3:0] n);
+  always @(posedge clk) if (!rst_n) n <= 4'd0; else if (en) n <= (n == 4'd9) ? 4'd0 : n + 4'd1;
+endmodule
+"""
+    rule = {"kind": "property", "id": "decimal", "module": "counter", "when": "rst_n",
+            "expect": "n <= 4'd9"}
+    task = make(tmp_path / "case", "counter", source, [rule])
+    outcome = Ward(task, FAST).run()
+    status = write_formal(task, outcome.package, tmp_path / "out", seconds=120)
+    assert status["proven"] >= 1
+    assert all(p["sby"].startswith("proven") for p in status["properties"].values())
+    formal = tmp_path / "out" / "formal"
+    assert "assert property" not in "".join(f.read_text() for f in (formal / "rtl").iterdir())
+    rerun = subprocess.run(["sby", "-f", "ward.sby"], cwd=formal, capture_output=True,
+                           text=True, timeout=300)
+    assert "DONE (PASS" in rerun.stdout

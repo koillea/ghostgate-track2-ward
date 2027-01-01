@@ -91,6 +91,10 @@ expected answers) and on new data (compared with the same data after two other v
 written). The second catches payloads that only freeze or repeat a result.
 
 Gate netlists (Yosys `write_verilog` output) are read like RTL; locations then point at gate lines.
+Each run also writes `formal/`: a copy of the design with every proven property as an
+immediate assertion inside its own module, an assumption that the run starts in reset,
+`ward.sby`, and the log of SymbiYosys proving them (`status.json` says which passed).
+Open-source Yosys reads this form; it does not read concurrent SVA or `bind`.
 Each run writes `assertions.sv`: every rule as a concurrent SVA assertion in a checker module
 bound to its module (`bind host ward_sva_host ...`), and each secret rule as the two-copy wrapper
 the Ward checks, with its assertion inside. The report's `coverage` says, per class, how far
@@ -191,6 +195,7 @@ threat models come with checkable rules; in the contest, writing those from pros
 | `ward/ciphers.py`, `ward/reference.py` | Reference cipher models, and checking results against a spec's formula |
 | `ward/drift.py` | Public tests repeated without reset, and with values written between passes |
 | `ward/sva.py` | The rules as SystemVerilog assertions (`assertions.sv`) |
+| `ward/export.py` | `formal/`: proven properties as in-module asserts, a SymbiYosys job and its proof log |
 
 ## Known limits
 
