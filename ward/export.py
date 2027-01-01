@@ -96,24 +96,25 @@ def write_formal(task: Task, package: dict[str, Any], dest: Path, seconds: int =
         status["faults"] = {"planted": strength.get("faults"),
                             "change_an_output": strength.get("visible"),
                             "caught_by_none": strength.get("visible_missed")}
-    # Each property alone: its cone is small, and one slow proof does not hold up the rest.
-    work = folder / "runs"
-    work.mkdir()
-    for f in files:
-        shutil.copy(f, work / f.name)
+    # Each property alone, in its own folder (SymbiYosys keeps a status database per
+    # folder): its cone is small, and one slow proof does not hold up the rest.
     each = max(30, min(seconds, PER_PROPERTY_S))
-    (work / "ward.sby").write_text(_job(task, [f.name for f in files], props, depth, each))
 
     def prove(prop: Property) -> str:
+        work = folder / "runs" / prop.id
+        work.mkdir(parents=True)
+        for f in files:
+            shutil.copy(f, work / f.name)
+        (work / "ward.sby").write_text(_job(task, [f.name for f in files], [prop], depth, each))
         try:
             result = run(["sby", "-f", "ward.sby", prop.id], work, each + 120)
         except ToolError as exc:
             return f"not run ({str(exc)[-120:]})"
-        (work / f"{prop.id}.log").write_text(result.out)
+        (work / "sby.log").write_text(result.out)
         done = re.search(r"DONE \((\w+)", result.out)
         outcome = done[1] if done else "ERROR"
-        return (f"proven (runs/{prop.id}.log)" if outcome == "PASS"
-                else f"{outcome.lower()} (runs/{prop.id}.log)")
+        log = f"runs/{prop.id}/sby.log"
+        return f"proven ({log})" if outcome == "PASS" else f"{outcome.lower()} ({log})"
 
     with ThreadPoolExecutor(max(1, workers)) as pool:
         for prop, outcome in zip(props, pool.map(prove, props), strict=True):

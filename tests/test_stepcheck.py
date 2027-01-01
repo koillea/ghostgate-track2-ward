@@ -10,6 +10,7 @@ from ward.design import inspect
 from ward.flow import compile_rules, property_model
 from ward.mine import mine
 from ward.props import Property
+from ward.sim import Simulator
 from ward.task import Task, load
 
 
@@ -72,19 +73,57 @@ def _runs() -> list[list[dict[str, int]]]:
 def test_step_properties_are_found_and_proven(tmp_path: Path) -> None:
     task = _task(tmp_path / "clean", _core())
     design = inspect(task)
-    found: dict[str, Property] = {}
+    found: dict[str, list[Property]] = {}
     for prop, _ in mine(task, design, _runs()):
         if prop.id.startswith("step_"):
-            found[prop.id.rsplit("_", 2)[1]] = prop  # the last: the strongest guard
-    assert {"round", "schedule", "count", "load", "final"} <= set(found)
-    assert all(p.clause == "F1" for p in found.values())
-    net = compile_rules(task, design, list(found.values()), tmp_path / "gates")
-    for kind in ("round", "schedule", "final"):
-        assert prove(property_model(net, [found[kind]]), 120)[0], kind
+            found.setdefault(prop.id.rsplit("_", 2)[1], []).append(prop)
+    assert {"round", "schedule", "count", "load", "final", "hold"} <= set(found)
+    assert all(p.clause == "F1" for props in found.values() for p in props)
+    net = compile_rules(task, design, [p for ps in found.values() for p in ps],
+                        tmp_path / "gates")
+    proven = {}
+    for kind in ("round", "schedule", "final", "load"):
+        proven[kind] = next((p for p in found[kind]
+                             if prove(property_model(net, [p]), 120)[0]), None)
+        assert proven[kind], kind
 
     # One S-box entry changed: the reference round no longer holds.
     broken = _task(tmp_path / "broken", _core().replace("4'h9: sbox = 4'hE;",
                                                          "4'h9: sbox = 4'hD;"))
-    net = compile_rules(broken, inspect(broken), [found["round"]], tmp_path / "gates2")
-    proven, cycles = prove(property_model(net, [found["round"]]), 120)
-    assert not proven and cycles
+    round_ = proven["round"]
+    assert round_
+    net = compile_rules(broken, inspect(broken), [round_], tmp_path / "gates2")
+    holds, cycles = prove(property_model(net, [round_]), 120)
+    assert not holds and cycles
+
+
+def test_a_proof_deeper_than_the_solver_reaches_replays_with_a_run_that_shows_it(
+        tmp_path: Path) -> None:
+    """Replay asks the solver whether a proven property ever applies; a cipher round can sit
+    further from reset than it looks. A recorded run where it applies stands in."""
+    from ward.evidence import package, proof_claim, replay
+
+    source = """module slow(input clk, input rst_n, output reg [6:0] n);
+  always @(posedge clk) if (!rst_n) n <= 7'd0; else if (n != 7'd127) n <= n + 7'd1;
+endmodule
+"""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "slow.v").write_text(source)
+    (tmp_path / "task.json").write_text(json.dumps({
+        "top": "slow", "rtl": ["rtl/slow.v"], "clock": "clk", "reset": "rst_n",
+        "reset_active": 0, "tests": [], "threat_model": "threat.json"}))
+    (tmp_path / "threat.json").write_text(json.dumps({"clauses": [
+        {"id": "F1", "text": "n counts", "assets": ["n"]}]}))
+    task = load(tmp_path)
+    late = Property("late", "F1", "slow", "rst_n && $past(rst_n) && $past(n == 7'd90)",
+                    "n == 7'd91")
+    claim = proof_claim(late, "prove", 20, "proven")
+    alone = replay(task, package(task, "certify", [claim]))
+    assert "the property never applies, so it proves nothing" in alone.outcomes[0].reason
+    run = [{"rst_n": 0}] * 2 + [{"rst_n": 1}] * 100
+    with Simulator(task, inspect(task), [late], show=()) as sim:
+        at = sim.run(run).applies["late"]
+    shown = {**claim, "applies": {"stimulus": run, "cycle": at}}
+    assert replay(task, package(task, "certify", [shown])).outcomes[0].ok
+    wrong = {**claim, "applies": {"stimulus": run, "cycle": at + 1}}
+    assert not replay(task, package(task, "certify", [wrong])).outcomes[0].ok

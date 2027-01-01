@@ -99,12 +99,17 @@ planted faults each property caught). Open-source Yosys reads this form; it does
 concurrent SVA or `bind`.
 
 Step properties (`ward/stepcheck.py`) compare a cipher core with the standard one clock at a
-time. From ordinary runs the Ward finds a pair of registers whose next value is one reference
-round of the current one (PRESENT-80 so far), the counter that numbers the key schedule, and
-when the core loads, holds and writes its result; the Verilog reference steps (`ward/svref.py`)
-come from the cipher paper, not the design. Properties mined from the design describe a fault
-the design carries everywhere; these break on it. On a PRESENT core they kill every planted
-fault that changes the ciphertext.
+time. From ordinary runs and runs that finish whole operations, the Ward finds registers whose
+next value is a reference step of their current values (PRESENT-80, Speck 64/128, LEA-128 and
+Trivium rounds, key schedules and results), the counter that numbers the key schedule, word
+moves, and when the core loads and holds; the Verilog reference steps (`ward/svref.py`) come
+from the cipher papers, not the design. Properties mined from the design describe a fault the
+design carries everywhere; these break on it. A one-clock property is proven cheaply: no run
+from any start state breaks it within a few clocks. A proof whose property applies deeper than
+the replay's solver reaches carries a recorded run that shows where it applies, and replay
+re-simulates it. Fault scoring drops any property that fires on the design as it is.
+On the deep nested practice design (LEA key derivation, PRESENT and Speck layers, Trivium mask)
+the kept properties catch 39 of 53 planted faults that change an output, against 15 before.
 Each run writes `assertions.sv`: every rule as a concurrent SVA assertion in a checker module
 bound to its module (`bind host ward_sva_host ...`), and each secret rule as the two-copy wrapper
 the Ward checks, with its assertion inside. The report's `coverage` says, per class, how far

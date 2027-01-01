@@ -29,18 +29,26 @@ class Strength:
     faults: int = 0
     active: set[int] = field(default_factory=set)  # faults that change an output in some run
     caught: dict[str, set[int]] = field(default_factory=dict)  # rule id -> faults it catches
+    # Rules that break on the design as it is, in these runs: their catches mean nothing.
+    unsound: set[str] = field(default_factory=set)
+    where: dict[int, str] = field(default_factory=dict)  # fault -> "module file:line"
 
     @property
     def missed(self) -> set[int]:
         """Faults that visibly matter and that no rule catches."""
         return self.active - set().union(*self.caught.values())
 
-    def useful(self) -> list[str]:
-        """A small set of rules that together catch everything any of them catches."""
+    def useful(self, prefer: Callable[[str], bool] = lambda _: False) -> list[str]:
+        """A small set of rules that together catch everything any of them catches.
+
+        Among rules that catch as much, those `prefer` names go first."""
         chosen: list[str] = []
-        left = set().union(*self.caught.values())
+        left = set().union(*self.caught.values()) & self.active
         while left:
-            best = max(self.caught, key=lambda r: len(self.caught[r] & left))
+            best = max(sorted(self.caught),
+                       key=lambda r: (len(self.caught[r] & left), prefer(r)))
+            if not self.caught[best] & left:
+                break
             chosen.append(best)
             left -= self.caught[best]
         return chosen
@@ -54,8 +62,13 @@ def score(task: Task, rules: list[Rule], runs: list[list[Cycle]], count: int = 6
     with tempfile.TemporaryDirectory(prefix="ward-strength-") as tmp:
         dest = Path(tmp).resolve()
         broken, made = make_mutants(task, count, dest, only=_near(task, rules))
+        listed = [line for line in (dest / "list.txt").read_text().splitlines() if line.strip()]
         net = compile_rules(broken, inspect(broken), rules, dest / "gates", probe=True)
     result = Strength(made, caught={r.id: set() for r in rules})
+    for number, line in enumerate(listed, 1):
+        module = re.search(r"-module (\S+)", line)
+        src = re.search(r"-src (?:\S*/)?([^/\s]+?:\d+)", line)
+        result.where[number] = " ".join(m[1] for m in (module, src) if m)
     outputs = [x for name, bits in net.outputs.items() if name.startswith("ward_out_")
                for x in bits]
     for start in range(1, made + 1, LANES - 1):
@@ -68,6 +81,8 @@ def score(task: Task, rules: list[Rule], runs: list[list[Cycle]], count: int = 6
             changed = int(np.bitwise_or.reduce(seen[1:] ^ usual[1:], axis=None))
             result.active |= {f for k, f in enumerate(faults) if changed >> k & 1}
             for rule_id, hits in _hits(net, rules, lanes).items():
+                if hits & 1:
+                    result.unsound.add(rule_id)
                 result.caught[rule_id] |= {f for k, f in enumerate(faults) if hits >> k & 1}
 
     plain = [r for r in rules if isinstance(r, Property)]
@@ -84,6 +99,8 @@ def score(task: Task, rules: list[Rule], runs: list[list[Cycle]], count: int = 6
         return {r.id for r in rules if isinstance(r, NoFlow)
                 and flow_model(faulty, r, runs).ask(search, solver_s)[1]}
 
+    for rule_id in result.unsound:
+        result.caught[rule_id] = set()
     rest = sorted(result.missed)
     with ThreadPoolExecutor(workers) as pool:
         for fault, ids in zip(rest, pool.map(solve, rest), strict=True):

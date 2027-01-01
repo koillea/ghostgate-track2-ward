@@ -84,9 +84,14 @@ def _block(prop: Property, clock: str) -> str:
     return f"""
 `ifdef WARD_{prop.id}
   reg ward_live_{prop.id} = 1'b0;
+`ifdef WARD_SIM
+  reg ward_seen_{prop.id} = 1'b0;
+`endif
   always @(posedge {clock}) ward_live_{prop.id} <= 1'b1;
   always @(posedge {clock}) if (ward_live_{prop.id} && ({prop.when})) begin
 `ifdef WARD_SIM
+    if (!ward_seen_{prop.id}) $display("WARD_APPLIES {prop.id} %0t", $time);
+    ward_seen_{prop.id} <= 1'b1;
     if (!({prop.expect})) $display("WARD_VIOLATION {prop.id} %0t", $time);
 `elsif WARD_COVER
     cover (1'b1);

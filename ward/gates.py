@@ -15,7 +15,7 @@ import re
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -572,6 +572,15 @@ class Model:
         latches = [Latch(x.node, moved(x.next), x.start or 0, x.name) for x in self.latches]
         latches.append(Latch(started >> 1, 1, 0, "ward_started"))
         return Model(graph, inputs, latches, moved(self.bad))
+
+    def from_anywhere(self, kept: tuple[str, ...]) -> Model:
+        """Every register starts at any value, except those whose name holds one of `kept`.
+
+        A property that no run from such a start breaks within a few cycles holds in
+        every reachable state: a cheap proof for properties about one clock step."""
+        opened = [replace(x, start=None) if not any(k in x.name for k in kept) else x
+                  for x in self.latches]
+        return Model(self.graph, self.inputs, opened, self.bad).open_start()
 
     # -- files and solvers ------------------------------------------------------
 

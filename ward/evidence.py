@@ -146,8 +146,21 @@ def _replay_proof(task: Task, design: Design, prop: Property, claim: dict[str, A
     _expect(outcome in (formal.PROVEN, formal.BOUNDED), f"the solver says {outcome}")
     claimed = claim["outcome"]
     _expect(outcome == claimed, f"this is {outcome}, but the package says {claimed}")
-    _expect(formal.reachable(task, prop, depth), "the property never applies, so it proves nothing")
+    if not formal.reachable(task, prop, depth):
+        # Too deep for the solver to reach: a run in the claim shows where it applies.
+        _expect(_applies(task, design, prop, claim.get("applies")),
+                "the property never applies, so it proves nothing")
     return f"{prop.id} is {outcome} at depth {depth}"
+
+
+def _applies(task: Task, design: Design, prop: Property, shown: Any) -> bool:
+    if not isinstance(shown, dict) or not isinstance(shown.get("cycle"), int):
+        return False
+    cycles = expand(shown.get("stimulus", []))
+    if not cycles or cycles[0].get(task.reset, 0) != task.reset_active:
+        return False
+    with Simulator(task, design, [prop], show=()) as sim:
+        return bool(sim.run(cycles).applies.get(prop.id) == shown["cycle"])
 
 
 _KINDS: dict[str, Callable[[Task, Design, Property, dict[str, Any]], str]] = {

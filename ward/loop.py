@@ -48,7 +48,8 @@ from ward.vectors import load_tests
 T = TypeVar("T")
 MINED = 12  # guesses to keep as evidence
 COSTLY = 200_000  # gates behind a guess
-STEP_PROOF_S = 90
+STEP_FRAMES = 6  # clocks checked from any start: the checker's own registers need some
+WARD_REGISTERS = ("ward_live", "ward_bad", "ward_on")  # the checker's own: they start as written
 EXPLORE = 0.12  # share of the time for waking suspect logic
 LANES = 64  # runs the gate simulator plays at once
 MORE_PER_RULE = 3  # further trojans looked for behind each broken rule
@@ -244,13 +245,22 @@ class Ward:
                 task, kept, ordinary[: len(public) + 4] + self.whole, settings.faults,
                 settings.workers,
                 more=lambda: self.left() > until), None)
+        if strength and strength.unsound:
+            # A rule that breaks in ordinary runs of the design as it is was not proven.
+            self.note(f"strength: {len(strength.unsound)} proven rules break in plain runs: "
+                      f"{', '.join(sorted(strength.unsound)[:8])}")
+            proofs = [p for p in proofs if p["rule"]["id"] not in strength.unsound]
         if strength:
             self.say(f"strength: rules catch {len(strength.active - strength.missed)} of "
                      f"{len(strength.active)} faults that change an output")
 
         # Mined properties cost replay time, so keep only those known to earn it.
-        useful = {r.id for r in rules} | set(strength.useful()[:MINED] if strength else [])
+        # Those compared with a reference cipher go first: they say what the design
+        # should do, where mined ones say what it does.
+        useful = {r.id for r in rules} | set(
+            strength.useful(lambda r: r.startswith("step_"))[:MINED] if strength else [])
         proofs = [p for p in proofs if p["rule"]["id"] in useful]
+        self._optional("where proofs apply", lambda: self._show_applies(design, proofs), None)
 
         net = compile_rules(task, design, [f.rule for f in (*findings, *surprises)],
                             work / "whole", probe=True)
@@ -265,6 +275,23 @@ class Ward:
         confirmed += self._optional(
             "more trojans", lambda: self._more(net, confirmed, ordinary, design, work), [])
         return self._judge(confirmed, proofs, leads, strength.__dict__ if strength else None)
+
+    def _show_applies(self, design: Design, proofs: list[dict[str, Any]]) -> None:
+        """A proof says something only if its property ever applies. Replay asks the solver
+        for a run where it does; deep in a design that is out of the solver's reach, so
+        each learned property also carries a run that shows it."""
+        props = {p["rule"]["id"]: rule_from_json(p["rule"]) for p in proofs
+                 if p["rule"]["id"].startswith(("mined_", "step_"))}
+        plain = [r for r in props.values() if isinstance(r, Property)]
+        if not plain:
+            return
+        with Simulator(self.task, design, plain, show=()) as sim:
+            for cycles in self.whole:
+                applies = sim.run(cycles).applies
+                for proof in proofs:
+                    at = applies.get(proof["rule"]["id"])
+                    if at is not None and "applies" not in proof:
+                        proof["applies"] = {"stimulus": cycles, "cycle": at}
 
     def _explore(self, design: Design, rules: list[Rule], ordinary: list[list[Cycle]],
                  work: Path) -> list[list[Cycle]]:
@@ -781,8 +808,12 @@ class Ward:
             model = property_model(net, [guess[0]])
             if len(model.graph.left) > COSTLY:
                 return False, None  # replaying its proof would cost more than it is worth
-            # A step property compares with a whole reference round, which takes longer.
-            return prove(model, STEP_PROOF_S if guess[0].id.startswith("step_") else 10)
+            # About one clock step: if no run from any start breaks it within a few
+            # clocks, it holds in every reachable state. Cheap where pdr is not.
+            if guess[0].id.startswith("step_") and model.from_anywhere(
+                    WARD_REGISTERS).bounded(STEP_FRAMES, 20):
+                return True, None
+            return prove(model, 10)
 
         with ThreadPoolExecutor(self.settings.workers) as pool:
             for (prop, support), (proven, cycles) in zip(
@@ -1025,7 +1056,10 @@ class Ward:
             missed = strength["active"] - set().union(*strength["caught"].values())
             report["strength"] = {"faults": strength["faults"], "visible": len(strength["active"]),
                                   "visible_missed": len(missed),
-                                  "caught": {k: len(v) for k, v in strength["caught"].items()}}
+                                  "caught": {k: len(v) for k, v in strength["caught"].items()},
+                                  "unsound": sorted(strength.get("unsound", ())),
+                                  "missed_at": sorted(strength.get("where", {}).get(f, "?")
+                                                      for f in missed)}
         return Outcome(pack, result, report)
 
 

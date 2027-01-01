@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 
@@ -22,6 +22,7 @@ PERIOD = 10
 class Trace:
     outputs: list[Cycle]
     violations: dict[str, list[int]]  # property id -> cycles where it failed
+    applies: dict[str, int] = field(default_factory=dict)  # property id -> first cycle it applies
 
 
 class Simulator:
@@ -129,4 +130,6 @@ class Simulator:
         violations: dict[str, list[int]] = {}
         for prop, time in re.findall(r"^WARD_VIOLATION (\w+) (\d+)$", result.out, re.M):
             violations.setdefault(prop, []).append(int(time) // PERIOD)
-        return Trace(outputs, violations)
+        applies = {prop: int(time) // PERIOD for prop, time in
+                   re.findall(r"^WARD_APPLIES (\w+) (\d+)$", result.out, re.M)}
+        return Trace(outputs, violations, applies)
