@@ -124,6 +124,7 @@ def mine(task: Task, design: Design, runs: list[list[Cycle]]) -> list[tuple[Prop
 
     scopes = relevant(task, design)
     stepped = [s for s in stepcheck.scopes_for(design) if s not in scopes]
+    stepped += [s for s in stepcheck.parents(design) if s not in scopes + stepped]
     if not scopes and not stepped:
         return []
     clause = stepcheck.clause_for(task)

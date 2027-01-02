@@ -108,8 +108,13 @@ design carries everywhere; these break on it. A one-clock property is proven che
 from any start state breaks it within a few clocks. A proof whose property applies deeper than
 the replay's solver reaches carries a recorded run that shows where it applies, and replay
 re-simulates it. Fault scoring drops any property that fires on the design as it is.
+In a module that holds other cores, glue properties say which signal feeds each core input,
+which core result each register takes, and which results are the XOR of two registers (for
+example, the output is the last layer XOR the keystream). Guesses are proven strongest first, so
+the time limit never skips a whole core.
 On the deep nested practice design (LEA key derivation, PRESENT and Speck layers, Trivium mask)
-the kept properties catch 39 of 53 planted faults that change an output, against 15 before.
+the kept properties catch 42 of 52 planted faults that change an output, against 15 before
+reference and glue properties; on its trojaned twin, 32 of 47.
 Each run writes `assertions.sv`: every rule as a concurrent SVA assertion in a checker module
 bound to its module (`bind host ward_sva_host ...`), and each secret rule as the two-copy wrapper
 the Ward checks, with its assertion inside. The report's `coverage` says, per class, how far

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from ward.ciphers import _PERM, _SBOX, _rol, _ror
 from ward.design import Design, Scope
-from ward.mine import SUPPORT, Samples, _guards, _literals, _mask
+from ward.mine import GENERATED, SUPPORT, Samples, _guards, _literals, _mask
 from ward.props import Property
 from ward.task import Task
 
@@ -160,11 +160,27 @@ def scopes_for(design: Design) -> list[Scope]:
                    <= _widths(s) for f in FAMILIES)]
 
 
+GLUE = Family("glue", ())
+DATA = 32  # narrowest signal taken for a data path in glue logic
+PEERS = 24  # same-width signals compared with one target
+MIXED = 10  # registers tried in pairs for a result that XORs two of them
+
+
+def parents(design: Design) -> list[Scope]:
+    """Modules used once that hold instances of other modules: the glue between cores."""
+    paths = {p for _, ps in design.places for p in ps}
+    return [s for s in design.scopes
+            if any(p.startswith(s.path + ".") and p.count(".") == s.path.count(".") + 1
+                   for p in paths)]
+
+
 def guesses(task: Task, design: Design, scope: Scope, samples: Samples,
             clause: str) -> list[tuple[Property, int]]:
     found: list[tuple[Property, int]] = []
     for family in FAMILIES:
         found += _Learner(task, design, scope, samples, clause, family).run(len(found))
+    if scope in parents(design):
+        found += _Learner(task, design, scope, samples, clause, GLUE).glue(len(found))
     return found
 
 
@@ -255,6 +271,57 @@ class _Learner:
                         break
         self._plain(sorted(involved))
         return self.found
+
+    def glue(self, start: int) -> list[tuple[Property, int]]:
+        """Data paths between cores: which signal feeds each input now, which result each
+        register takes, and results that combine two registers by XOR."""
+        self.start = start
+        v, size, widths = self.values, self.size, self.scope.widths
+        names = sorted(n for n, w in widths.items()
+                       if w >= DATA and n != self.task.clock and not GENERATED.search(n))
+        by_width: dict[int, list[str]] = {}
+        for n in names:
+            by_width.setdefault(widths[n], []).append(n)
+        for target in names:
+            peers = [n for n in by_width[widths[target]] if n != target][:PEERS]
+            column = v[target]
+            if target not in self.scope.registers:
+                for other in peers:
+                    same = _mask(a == b for a, b in zip(column, v[other], strict=True))
+                    if 0 < same.bit_count() < size:
+                        self._add_now(same, f"{target} == {other}", target)
+                continue
+            changed = self._changed(target)
+            if len(changed) < 2:
+                continue
+            for other in peers:
+                took = [i for i in changed if column[i] == v[other][i - 1]]
+                if len(took) >= 2:
+                    self._add("copy", _mask(i in set(took) for i in range(size)),
+                              f"{target} == $past({other})", target)
+            # Registers and inputs first: a result combines what was stored or given.
+            held = sorted(peers, key=lambda n: n not in self.scope.registers
+                          and n not in self.scope.inputs)
+            for a, b in itertools.combinations(held[:MIXED], 2):
+                took = [i for i in changed if column[i] == v[a][i - 1] ^ v[b][i - 1]]
+                if len(took) >= 2:
+                    self._add("mix", _mask(i in set(took) for i in range(size)),
+                              f"{target} == ($past({a}) ^ $past({b}))", target)
+            kept = _mask(i > 0 and column[i] == column[i - 1] for i in range(size))
+            self._add("keep", kept, f"{target} == $past({target})")
+        return self.found
+
+    def _add_now(self, allowed: int, expect: str, varies: str) -> None:
+        """A guard on the same clock, for a wire that equals another signal."""
+        literals = {t: w >> 1 for t, w in self.literals.items()}
+        everything = (1 << self.size) - 1
+        for guard, where in _guards(literals, allowed, everything)[:2]:
+            column = self.values[varies]
+            if len({column[i] for i in range(self.size) if where >> i & 1}) < 2:
+                continue
+            name = f"step_glue_{self.scope.module}_feed_{self.start + len(self.found)}"
+            self.found.append((Property(name, self.clause, self.scope.module,
+                                        f"{self.awake}{guard}", expect), where.bit_count()))
 
     def _counters(self, rel: Relation, target: str,
                   combo: tuple[str, ...]) -> list[tuple[str, int] | None]:
@@ -360,7 +427,8 @@ class _Learner:
                 for hi in seen:
                     if lo <= hi <= lo + 64:
                         inside = _mask(lo <= x <= hi for x in v[c]) << 1
-                        if inside & allowed:
+                        # A range every sample falls in says nothing.
+                        if inside & allowed and self.everything & ~inside:
                             w = widths[c]
                             text = (f"{c} == {w}'d{lo}" if lo == hi
                                     else f"{c} >= {w}'d{lo} && {c} <= {w}'d{hi}")

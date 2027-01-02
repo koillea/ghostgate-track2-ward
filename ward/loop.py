@@ -794,7 +794,8 @@ class Ward:
     def _mine(self, design: Design, ordinary: list[list[Cycle]],
               work: Path) -> tuple[list[dict[str, Any]], list[Finding]]:
         """Properties guessed from ordinary runs: proofs, and guesses the solver broke."""
-        guesses = mine(self.task, design, ordinary)
+        # The time may run out: reference relations first, in every module, then the rest.
+        guesses = sorted(mine(self.task, design, ordinary), key=_urgency)
         if not guesses:
             return [], []
         net = compile_rules(self.task, design, [g for g, _ in guesses], work / "mined")
@@ -1179,3 +1180,11 @@ def _declassified(rule: Rule, design: Design, public: list[list[Cycle]],
     observe = tuple((name, f"({condition}) && {aside}") for name, condition in rule.observe)
     shown = ", ".join(f"{part}=0x{v:x}" for v in sorted(seen))
     return replace(rule, id=rule.id + NARROWED, observe=observe), shown
+
+
+def _urgency(guess: tuple[Property, int]) -> int:
+    """Relations to a reference cipher or between cores first; plain holds last."""
+    name = guess[0].id
+    if not name.startswith("step_"):
+        return 1
+    return 2 if any(f"_{kind}_" in name for kind in ("keep", "hold", "count")) else 0

@@ -127,3 +127,57 @@ endmodule
     assert replay(task, package(task, "certify", [shown])).outcomes[0].ok
     wrong = {**claim, "applies": {"stimulus": run, "cycle": at + 1}}
     assert not replay(task, package(task, "certify", [wrong])).outcomes[0].ok
+
+
+def _wrapped(result: str) -> str:
+    # The core inside a top that masks its result: the glue between modules.
+    return _core() + f"""module wrap(input clk, input rst_n, input go, input [63:0] pt,
+            input [79:0] key, input [63:0] mask_in, output reg [63:0] ct, output reg ok);
+  reg [63:0] mask; wire p_done; wire [63:0] p_dout;
+  present_core u_p(.clk(clk), .rst_n(rst_n), .start(go), .din(pt), .key(key),
+                   .done(p_done), .dout(p_dout));
+  always @(posedge clk) begin
+    if (!rst_n) begin mask <= 0; ct <= 0; ok <= 0; end
+    else begin
+      if (go) begin mask <= mask_in; ok <= 0; end
+      if (p_done) begin ct <= {result}; ok <= 1; end
+    end
+  end
+endmodule
+"""
+
+
+def test_glue_between_cores_is_found_and_a_changed_mask_breaks_it(tmp_path: Path) -> None:
+    def task(folder: Path, result: str) -> Task:
+        (folder / "rtl").mkdir(parents=True)
+        (folder / "rtl" / "wrap.v").write_text(_wrapped(result))
+        (folder / "task.json").write_text(json.dumps({
+            "top": "wrap", "rtl": ["rtl/wrap.v"], "clock": "clk", "reset": "rst_n",
+            "reset_active": 0, "tests": [], "threat_model": "threat.json"}))
+        (folder / "threat.json").write_text(json.dumps({"clauses": [
+            {"id": "F1", "text": "ct is PRESENT-80 of pt under key, masked", "assets": ["ct"]}]}))
+        return load(folder)
+
+    rng = random.Random(2)
+    runs = []
+    for _ in range(3):
+        cycles = [{"rst_n": 0}] * 2
+        for _ in range(5):
+            cycles.append({"rst_n": 1, "go": 1, "pt": rng.getrandbits(64),
+                           "key": rng.getrandbits(80), "mask_in": rng.getrandbits(64)})
+            cycles += [{"rst_n": 1}] * (34 + rng.randrange(4))
+        runs.append(cycles)
+    clean = task(tmp_path / "clean", "p_dout ^ mask")
+    design = inspect(clean)
+    mixes = [p for p, _ in mine(clean, design, runs)
+             if p.id.startswith("step_glue_") and "^" in p.expect and "ct ==" in p.expect]
+    assert mixes
+    net = compile_rules(clean, design, mixes, tmp_path / "gates")
+    proven = next((p for p in mixes if prove(property_model(net, [p]), 120)[0]), None)
+    assert proven
+
+    # The glue takes the plaintext in place of the mask once a word matches: it breaks.
+    changed = task(tmp_path / "changed", "p_dout ^ (pt[15:0] == 16'hBEEF ? pt : mask)")
+    net = compile_rules(changed, inspect(changed), [proven], tmp_path / "gates2")
+    holds, cycles = prove(property_model(net, [proven]), 120)
+    assert not holds and cycles
